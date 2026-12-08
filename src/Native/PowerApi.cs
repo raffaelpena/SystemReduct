@@ -12,6 +12,27 @@ namespace SystemReduct.Native
         public static readonly Guid BalancedGuid = new Guid("381b4222-f694-41f0-9685-ff5bb260df2e");
         public static readonly Guid HighPerformanceGuid = new Guid("8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c");
 
+        public const int ProcessorInformation = 11;
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct PROCESSOR_POWER_INFORMATION
+        {
+            public uint Number;
+            public uint MaxMhz;
+            public uint CurrentMhz;
+            public uint MhzLimit;
+            public uint MaxIdleState;
+            public uint CurrentIdleState;
+        }
+
+        [DllImport("powrprof.dll")]
+        public static extern uint CallNtPowerInformation(
+            int InformationLevel,
+            IntPtr InputBuffer,
+            uint InputBufferLength,
+            IntPtr OutputBuffer,
+            uint OutputBufferLength);
+
         [DllImport("powrprof.dll")]
         public static extern uint PowerGetActiveScheme(IntPtr UserRootPowerKey, out IntPtr ActivePolicyGuid);
 
@@ -53,6 +74,45 @@ namespace SystemReduct.Native
             Guid target = guid;
             errorCode = PowerSetActiveScheme(IntPtr.Zero, ref target);
             return errorCode == 0;
+        }
+
+        public static bool GetCpuFrequencies(out uint avgCurrentMhz, out uint maxMhz)
+        {
+            avgCurrentMhz = 0;
+            maxMhz = 0;
+
+            int coreCount = Math.Max(1, Environment.ProcessorCount);
+            int structSize = Marshal.SizeOf(typeof(PROCESSOR_POWER_INFORMATION));
+            int totalSize = structSize * coreCount;
+            IntPtr buffer = Marshal.AllocHGlobal(totalSize);
+            try
+            {
+                uint status = CallNtPowerInformation(ProcessorInformation, IntPtr.Zero, 0, buffer, (uint)totalSize);
+                if (status != 0) return false;
+
+                ulong sumCurrent = 0;
+                uint peakMax = 0;
+                for (int i = 0; i < coreCount; i++)
+                {
+                    IntPtr elemPtr = new IntPtr(buffer.ToInt64() + (i * structSize));
+                    PROCESSOR_POWER_INFORMATION info = (PROCESSOR_POWER_INFORMATION)
+                        Marshal.PtrToStructure(elemPtr, typeof(PROCESSOR_POWER_INFORMATION));
+                    sumCurrent += info.CurrentMhz;
+                    if (info.MaxMhz > peakMax) peakMax = info.MaxMhz;
+                }
+
+                avgCurrentMhz = (uint)(sumCurrent / (ulong)coreCount);
+                maxMhz = peakMax;
+                return peakMax > 0;
+            }
+            catch
+            {
+                return false;
+            }
+            finally
+            {
+                Marshal.FreeHGlobal(buffer);
+            }
         }
     }
 }

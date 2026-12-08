@@ -23,9 +23,9 @@ powershell -ExecutionPolicy Bypass -File .\build.ps1
 
 | Arquivo | O que estudar nele |
 | :--- | :--- |
-| `src/Native/NtApi.cs` | Chamadas nativas não documentadas em `ntdll.dll`: `NtSetSystemInformation` (igual ao Mem Reduct) e `NtSetInformationProcess` (`ProcessIoPriority`). |
-| `src/Native/Kernel32Api.cs` | Elevação de privilégios (`AdjustTokenPrivileges`), **EcoQoS** (`SetProcessInformation` / `ProcessPowerThrottling`), **Job Objects** (`JobObjectCpuRateControlInformation`), `EmptyWorkingSet`, `GetSystemTimes` e `GlobalMemoryStatusEx`. |
-| `src/Native/PowerApi.cs` | Troca de Planos de Energia via `powrprof.dll` (`PowerGetActiveScheme` / `PowerSetActiveScheme`). |
+| `src/Native/NtApi.cs` | Chamadas nativas não documentadas em `ntdll.dll`: `NtSetSystemInformation`, `NtQuerySystemInformation` (`SystemProcessorPerformanceInformation` por núcleo + `SystemMemoryListInformation` Standby/Modificada/Livre) e `NtSetInformationProcess` (`ProcessIoPriority`). |
+| `src/Native/Kernel32Api.cs` | Elevação de privilégios (`AdjustTokenPrivileges`), **EcoQoS** (`ProcessPowerThrottling`), **Job Objects** (`JobObjectCpuRateControlInformation`), `EmptyWorkingSet`, `GetPerformanceInfo`, `GetProcessIoCounters` (Disco I/O por processo) e `GlobalMemoryStatusEx`. |
+| `src/Native/PowerApi.cs` | Planos de Energia (`PowerGetActiveScheme` / `PowerSetActiveScheme`) e leitura de frequência/clock real da CPU (`CallNtPowerInformation` -> `ProcessorInformation`). |
 | `src/Native/NetworkApi.cs` | Limpeza do cache DNS via `dnsapi.dll` (`DnsFlushResolverCache`). |
 | `src/Native/HotkeyApi.cs` | Atalhos globais de teclado via `user32.dll` (`RegisterHotKey` / `WM_HOTKEY`: `Ctrl+Alt+M`, `Ctrl+Alt+G`, `Ctrl+Alt+E`). |
 | `src/Services/MemoryReducer.cs` | Motor de limpeza de RAM (Working Sets, System File Cache, Standby List, Low-Priority Standby, Modified Page List, Combine Memory, Registry Cache). |

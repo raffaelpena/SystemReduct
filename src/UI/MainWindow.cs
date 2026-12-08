@@ -80,10 +80,20 @@ namespace SystemReduct.UI
         private TextBlock _txtAutoRamLabel;
         private TextBlock _txtRamSessionFreed;
         private TextBlock _txtRamLiveDetail;
+        private ColumnDefinition _colRamActive;
+        private ColumnDefinition _colRamModified;
+        private ColumnDefinition _colRamStandby;
+        private ColumnDefinition _colRamFree;
+        private TextBlock _txtRamBreakdown;
+        private TextBlock _txtRamKernelStats;
         private double _sessionFreedMb;
         private DateTime _lastAutoRamClean = DateTime.MinValue;
 
         // CPU tab widgets
+        private TextBlock _txtCpuFreqStats;
+        private WrapPanel _coreBarsPanel;
+        private readonly List<ProgressBar> _coreBars = new List<ProgressBar>();
+        private readonly List<TextBlock> _coreLabels = new List<TextBlock>();
         private CheckBox _cbProBalance;
         private Slider _sliderProBalance;
         private TextBlock _txtProBalanceLabel;
@@ -96,6 +106,7 @@ namespace SystemReduct.UI
         // Processes tab widgets
         private DataGrid _procGrid;
         private TextBox _txtProcFilter;
+        private ComboBox _cmbProcSort;
         private CheckBox _cbHideSystem;
         private TextBlock _txtProcCount;
         private List<ProcessItem> _latestProcesses = new List<ProcessItem>();
@@ -579,12 +590,61 @@ namespace SystemReduct.UI
             header.Children.Add(titles);
             root.Children.Add(header);
 
-            // Live stats card
+            // Live stats + Kernel RAM Breakdown card (estilo Monitor de Recursos / RAMMap)
             StackPanel statsSp = new StackPanel();
             _txtRamLiveDetail = Theme.CreateHeading("RAM Fisica: carregando...", 15);
             statsSp.Children.Add(_txtRamLiveDetail);
-            _txtRamSessionFreed = Theme.CreateSubtext("Total liberado nesta sessao: 0,0 MB", 12.5);
-            _txtRamSessionFreed.Margin = new Thickness(0, 5, 0, 0);
+
+            // Barra segmentada proporcional (Em Uso | Modificada | Standby | Livre)
+            Border barWrap = new Border
+            {
+                Height = 18,
+                CornerRadius = new CornerRadius(5),
+                Background = Theme.BgInput,
+                BorderBrush = Theme.BorderSubtle,
+                BorderThickness = new Thickness(1),
+                Margin = new Thickness(0, 10, 0, 8),
+                ClipToBounds = true
+            };
+            Grid segGrid = new Grid();
+            _colRamActive = new ColumnDefinition { Width = new GridLength(50, GridUnitType.Star) };
+            _colRamModified = new ColumnDefinition { Width = new GridLength(2, GridUnitType.Star) };
+            _colRamStandby = new ColumnDefinition { Width = new GridLength(28, GridUnitType.Star) };
+            _colRamFree = new ColumnDefinition { Width = new GridLength(20, GridUnitType.Star) };
+            segGrid.ColumnDefinitions.Add(_colRamActive);
+            segGrid.ColumnDefinitions.Add(_colRamModified);
+            segGrid.ColumnDefinitions.Add(_colRamStandby);
+            segGrid.ColumnDefinitions.Add(_colRamFree);
+
+            Border bActive = new Border { Background = Theme.AccentRam, ToolTip = "RAM Ativa (Em Uso)" };
+            Grid.SetColumn(bActive, 0);
+            segGrid.Children.Add(bActive);
+
+            Border bMod = new Border { Background = Theme.AccentDisk, ToolTip = "Modified Page List (Modificada)" };
+            Grid.SetColumn(bMod, 1);
+            segGrid.Children.Add(bMod);
+
+            Border bStandby = new Border { Background = Theme.AccentCpu, ToolTip = "Standby List (Em Espera — zerada pela limpeza)" };
+            Grid.SetColumn(bStandby, 2);
+            segGrid.Children.Add(bStandby);
+
+            Border bFree = new Border { Background = Theme.AccentGpu, ToolTip = "RAM Livre / Zeroed" };
+            Grid.SetColumn(bFree, 3);
+            segGrid.Children.Add(bFree);
+
+            barWrap.Child = segGrid;
+            statsSp.Children.Add(barWrap);
+
+            _txtRamBreakdown = Theme.CreateSubtext("Composicao: carregando listas de memoria...", 12);
+            statsSp.Children.Add(_txtRamBreakdown);
+
+            _txtRamKernelStats = Theme.CreateSubtext("Cache / Kernel / Handles / Threads: carregando...", 11.5);
+            _txtRamKernelStats.Margin = new Thickness(0, 4, 0, 0);
+            statsSp.Children.Add(_txtRamKernelStats);
+
+            _txtRamSessionFreed = Theme.CreateSubtext("Total liberado nesta sessao: 0,0 MB", 12.2);
+            _txtRamSessionFreed.Foreground = Theme.AccentGpu;
+            _txtRamSessionFreed.Margin = new Thickness(0, 6, 0, 0);
             statsSp.Children.Add(_txtRamSessionFreed);
             Border statsCard = Theme.CreateCard(statsSp);
             statsCard.Margin = new Thickness(0, 0, 0, 14);
@@ -685,6 +745,52 @@ namespace SystemReduct.UI
             titles.Children.Add(Theme.CreateSubtext("Controle de picos em segundo plano (ProBalance), Modo Eficiencia (EcoQoS) e Planos de Energia.", 12.5));
             header.Children.Add(titles);
             root.Children.Add(header);
+
+            // Per-Core CPU & Frequency Telemetry card (NtQuerySystemInformation + CallNtPowerInformation)
+            StackPanel coresSp = new StackPanel();
+            DockPanel coreHead = new DockPanel();
+            _txtCpuFreqStats = Theme.CreateSubtext("Clock: -- MHz", 12);
+            _txtCpuFreqStats.VerticalAlignment = VerticalAlignment.Center;
+            DockPanel.SetDock(_txtCpuFreqStats, Dock.Right);
+            coreHead.Children.Add(_txtCpuFreqStats);
+            coreHead.Children.Add(Theme.CreateHeading("Telemetria por Nucleo Logico & Frequencia", 15));
+            coresSp.Children.Add(coreHead);
+
+            _coreBarsPanel = new WrapPanel { Margin = new Thickness(0, 10, 0, 0) };
+            int coreCount = Math.Max(1, Environment.ProcessorCount);
+            _coreBars.Clear();
+            _coreLabels.Clear();
+            for (int i = 0; i < coreCount; i++)
+            {
+                StackPanel cell = new StackPanel { Width = 148, Margin = new Thickness(0, 0, 12, 8) };
+                TextBlock lbl = new TextBlock
+                {
+                    Text = string.Format("Core {0}: 0%", i),
+                    FontFamily = Theme.FontMono,
+                    FontSize = 11.5,
+                    Foreground = Theme.TextSecondary,
+                    Margin = new Thickness(0, 0, 0, 3)
+                };
+                ProgressBar bar = new ProgressBar
+                {
+                    Height = 8,
+                    Minimum = 0,
+                    Maximum = 100,
+                    Value = 0,
+                    Foreground = Theme.AccentCpu,
+                    Background = Theme.BgInput,
+                    BorderThickness = new Thickness(0)
+                };
+                cell.Children.Add(lbl);
+                cell.Children.Add(bar);
+                _coreLabels.Add(lbl);
+                _coreBars.Add(bar);
+                _coreBarsPanel.Children.Add(cell);
+            }
+            coresSp.Children.Add(_coreBarsPanel);
+            Border coresCard = Theme.CreateCard(coresSp);
+            coresCard.Margin = new Thickness(0, 0, 0, 14);
+            root.Children.Add(coresCard);
 
             // ProBalance card
             StackPanel pbSp = new StackPanel();
@@ -829,6 +935,19 @@ namespace SystemReduct.UI
             DockPanel.SetDock(_cbHideSystem, Dock.Right);
             filterRow.Children.Add(_cbHideSystem);
 
+            _cmbProcSort = new ComboBox();
+            _cmbProcSort.Width = 132;
+            _cmbProcSort.Margin = new Thickness(10, 0, 0, 0);
+            _cmbProcSort.Padding = new Thickness(8, 5, 8, 5);
+            _cmbProcSort.FontSize = 12;
+            _cmbProcSort.Items.Add("Ordenar: CPU");
+            _cmbProcSort.Items.Add("Ordenar: RAM");
+            _cmbProcSort.Items.Add("Ordenar: Disco I/O");
+            _cmbProcSort.SelectedIndex = 0;
+            _cmbProcSort.SelectionChanged += delegate { RefreshProcessGrid(); };
+            DockPanel.SetDock(_cmbProcSort, Dock.Right);
+            filterRow.Children.Add(_cmbProcSort);
+
             _txtProcFilter = new TextBox();
             _txtProcFilter.Background = Theme.BgInput;
             _txtProcFilter.Foreground = Theme.TextPrimary;
@@ -912,10 +1031,11 @@ namespace SystemReduct.UI
             Theme.ApplyDarkDataGridStyle(_procGrid);
             _procGrid.Columns.Add(new DataGridTextColumn { Header = "PID", Binding = new Binding("Pid"), Width = 72 });
             _procGrid.Columns.Add(new DataGridTextColumn { Header = "Processo", Binding = new Binding("Name"), Width = new DataGridLength(1, DataGridLengthUnitType.Star) });
-            _procGrid.Columns.Add(new DataGridTextColumn { Header = "CPU %", Binding = new Binding("CpuPercent") { StringFormat = "{0:F1}%" }, Width = 80 });
-            _procGrid.Columns.Add(new DataGridTextColumn { Header = "RAM (MB)", Binding = new Binding("RamMb") { StringFormat = "{0:F1}" }, Width = 96 });
-            _procGrid.Columns.Add(new DataGridTextColumn { Header = "Prioridade", Binding = new Binding("PriorityText"), Width = 120 });
-            _procGrid.Columns.Add(new DataGridTextColumn { Header = "Controles Ativos", Binding = new Binding("StatusBadges"), Width = 190 });
+            _procGrid.Columns.Add(new DataGridTextColumn { Header = "CPU %", Binding = new Binding("CpuPercent") { StringFormat = "{0:F1}%" }, Width = 72 });
+            _procGrid.Columns.Add(new DataGridTextColumn { Header = "RAM (MB)", Binding = new Binding("RamMb") { StringFormat = "{0:F1}" }, Width = 86 });
+            _procGrid.Columns.Add(new DataGridTextColumn { Header = "Disco I/O", Binding = new Binding("DiskIoText"), Width = 88 });
+            _procGrid.Columns.Add(new DataGridTextColumn { Header = "Prioridade", Binding = new Binding("PriorityText"), Width = 112 });
+            _procGrid.Columns.Add(new DataGridTextColumn { Header = "Controles Ativos", Binding = new Binding("StatusBadges"), Width = 175 });
 
             root.Children.Add(_procGrid);
             return root;
@@ -1721,8 +1841,11 @@ namespace SystemReduct.UI
             // Overview Gauges & Sparklines
             _cpuGauge.SetValue(snap.CpuPercent, string.Format("{0:F0}%", snap.CpuPercent));
             _cpuSpark.UpdateData(snap.CpuHistory);
-            _cpuCardSub.Text = string.Format("{0}\n{1} nucleos logicos • Plano: {2}",
-                Truncate(snap.CpuName, 36), snap.LogicalCores, snap.ActivePowerPlan);
+            string clockStr = snap.CpuCurrentMhz > 0
+                ? string.Format(" • {0:F2} GHz", snap.CpuCurrentMhz / 1000.0)
+                : "";
+            _cpuCardSub.Text = string.Format("{0}\n{1} nucleos{2} • {3}",
+                Truncate(snap.CpuName, 36), snap.LogicalCores, clockStr, snap.ActivePowerPlan);
 
             _ramGauge.SetValue(snap.RamPercent, string.Format("{0:F0}%", snap.RamPercent));
             _ramSpark.UpdateData(snap.RamHistory);
@@ -1744,9 +1867,34 @@ namespace SystemReduct.UI
             _netCardSub.Text = string.Format("Down: {0}\nUp: {1}",
                 FormatSpeed(snap.NetDownloadKbPerSec), FormatSpeed(snap.NetUploadKbPerSec));
 
-            // RAM tab details
-            _txtRamLiveDetail.Text = string.Format("RAM Fisica: {0:F2} GB / {1:F2} GB ({2:F1}%) — Livre: {3:F2} GB",
+            // RAM tab details + Kernel breakdown bar
+            _txtRamLiveDetail.Text = string.Format("RAM Fisica: {0:F2} GB / {1:F2} GB ({2:F1}%) — Disponivel: {3:F2} GB",
                 snap.RamUsedGb, snap.RamTotalGb, snap.RamPercent, snap.RamFreeGb);
+
+            double totalMb = Math.Max(1.0, snap.RamActiveMb + snap.RamModifiedMb + snap.RamStandbyMb + snap.RamFreeRealMb);
+            _colRamActive.Width = new GridLength(Math.Max(0.5, (snap.RamActiveMb / totalMb) * 100.0), GridUnitType.Star);
+            _colRamModified.Width = new GridLength(Math.Max(snap.RamModifiedMb > 1 ? 0.8 : 0.0, (snap.RamModifiedMb / totalMb) * 100.0), GridUnitType.Star);
+            _colRamStandby.Width = new GridLength(Math.Max(snap.RamStandbyMb > 1 ? 0.8 : 0.0, (snap.RamStandbyMb / totalMb) * 100.0), GridUnitType.Star);
+            _colRamFree.Width = new GridLength(Math.Max(0.5, (snap.RamFreeRealMb / totalMb) * 100.0), GridUnitType.Star);
+
+            string kernelNote = snap.HasKernelMemoryLists
+                ? "listas reais do kernel"
+                : "estimativa — execute como Admin para Standby/Modified exatos";
+            _txtRamBreakdown.Text = string.Format(
+                "Em Uso: {0}  |  Modificada: {1}  |  Standby: {2}  |  Livre: {3}  ({4})",
+                FormatMbOrGb(snap.RamActiveMb),
+                FormatMbOrGb(snap.RamModifiedMb),
+                FormatMbOrGb(snap.RamStandbyMb),
+                FormatMbOrGb(snap.RamFreeRealMb),
+                kernelNote);
+
+            _txtRamKernelStats.Text = string.Format(
+                "System Cache: {0}  |  Kernel Pool: {1}  |  Processos: {2}  |  Threads: {3:N0}  |  Handles: {4:N0}",
+                FormatMbOrGb(snap.SystemCacheMb),
+                FormatMbOrGb(snap.KernelPoolMb),
+                snap.ProcessCount,
+                snap.ThreadCount,
+                snap.HandleCount);
 
             // Auto-clean RAM check
             if (_cbAutoCleanRam.IsChecked == true &&
@@ -1757,7 +1905,33 @@ namespace SystemReduct.UI
                 RunRamClean();
             }
 
-            // CPU tab details
+            // CPU tab details + Per-Core Bars & Frequency
+            if (_txtCpuFreqStats != null)
+            {
+                if (snap.CpuCurrentMhz > 0 && snap.CpuMaxMhz > 0)
+                {
+                    _txtCpuFreqStats.Text = string.Format(
+                        "Clock: {0:F2} / {1:F2} GHz ({2} MHz)  •  Threads: {3:N0}  •  Handles: {4:N0}",
+                        snap.CpuCurrentMhz / 1000.0, snap.CpuMaxMhz / 1000.0, snap.CpuCurrentMhz,
+                        snap.ThreadCount, snap.HandleCount);
+                }
+                else
+                {
+                    _txtCpuFreqStats.Text = string.Format("Threads: {0:N0}  •  Handles: {1:N0}", snap.ThreadCount, snap.HandleCount);
+                }
+            }
+            if (snap.CoreCpuPercents != null)
+            {
+                int n = Math.Min(snap.CoreCpuPercents.Length, _coreBars.Count);
+                for (int i = 0; i < n; i++)
+                {
+                    double pct = snap.CoreCpuPercents[i];
+                    _coreBars[i].Value = pct;
+                    _coreBars[i].Foreground = pct >= 85 ? Theme.AccentDanger : (pct >= 60 ? Theme.AccentDisk : Theme.AccentCpu);
+                    _coreLabels[i].Text = string.Format("Core {0}: {1:F0}%", i, pct);
+                }
+            }
+
             _txtProBalanceStatus.Text = string.Format("Processos atualmente contidos pelo ProBalance: {0}", _cpuReducer.ProBalanceActiveCount);
             _txtCpuPowerActive.Text = "Plano ativo no Windows: " + snap.ActivePowerPlan;
             HighlightPowerButton(_btnPowerSaver, snap.ActivePowerPlanGuid == PowerApi.PowerSaverGuid);
@@ -1829,6 +2003,23 @@ namespace SystemReduct.UI
                 }
                 filtered.Add(item);
             }
+
+            int sortMode = _cmbProcSort != null ? _cmbProcSort.SelectedIndex : 0;
+            filtered.Sort(delegate(ProcessItem a, ProcessItem b)
+            {
+                if (sortMode == 1)
+                {
+                    int c = b.RamMb.CompareTo(a.RamMb);
+                    return c != 0 ? c : b.CpuPercent.CompareTo(a.CpuPercent);
+                }
+                if (sortMode == 2)
+                {
+                    int c = b.DiskIoKbPerSec.CompareTo(a.DiskIoKbPerSec);
+                    return c != 0 ? c : b.CpuPercent.CompareTo(a.CpuPercent);
+                }
+                int cmp = b.CpuPercent.CompareTo(a.CpuPercent);
+                return cmp != 0 ? cmp : b.RamMb.CompareTo(a.RamMb);
+            });
 
             _procGrid.ItemsSource = filtered;
             _txtProcCount.Text = filtered.Count + " processo(s)";
@@ -2020,6 +2211,12 @@ namespace SystemReduct.UI
         {
             if (kbPerSec >= 1024.0) return string.Format("{0:F1}M", kbPerSec / 1024.0);
             return string.Format("{0:F0}K", kbPerSec);
+        }
+
+        private static string FormatMbOrGb(double mb)
+        {
+            if (mb >= 1024.0) return string.Format("{0:F2} GB", mb / 1024.0);
+            return string.Format("{0:F0} MB", mb);
         }
     }
 }

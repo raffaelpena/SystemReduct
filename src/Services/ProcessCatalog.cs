@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using SystemReduct.Native;
 
 namespace SystemReduct.Services
 {
@@ -10,6 +11,7 @@ namespace SystemReduct.Services
         public string Name { get; set; }
         public double CpuPercent { get; set; }
         public double RamMb { get; set; }
+        public double DiskIoKbPerSec { get; set; }
         public string PriorityText { get; set; }
         public int CpuCapPercent { get; set; }
         public bool EcoQoS { get; set; }
@@ -17,6 +19,16 @@ namespace SystemReduct.Services
         public bool ProBalanced { get; set; }
         public bool HasSavedRule { get; set; }
         public bool IsProtected { get; set; }
+
+        public string DiskIoText
+        {
+            get
+            {
+                if (DiskIoKbPerSec < 1.0) return "-";
+                if (DiskIoKbPerSec >= 1024.0) return string.Format("{0:F1} MB/s", DiskIoKbPerSec / 1024.0);
+                return string.Format("{0:F0} KB/s", DiskIoKbPerSec);
+            }
+        }
 
         public string StatusBadges
         {
@@ -46,7 +58,14 @@ namespace SystemReduct.Services
             public DateTime Time;
         }
 
+        private class IoSample
+        {
+            public ulong TotalBytes;
+            public DateTime Time;
+        }
+
         private readonly Dictionary<int, CpuSample> _prevSamples = new Dictionary<int, CpuSample>();
+        private readonly Dictionary<int, IoSample> _prevIoSamples = new Dictionary<int, IoSample>();
 
         private static readonly HashSet<string> ProtectedNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
         {
@@ -82,6 +101,7 @@ namespace SystemReduct.Services
                     string name = p.ProcessName;
                     double ramMb = p.WorkingSet64 / (1024.0 * 1024.0);
                     double cpuPct = 0;
+                    double diskIoKb = SampleProcessDiskIoKb(pid, now);
                     string prioText = "Normal";
 
                     try
@@ -122,6 +142,7 @@ namespace SystemReduct.Services
                     item.Name = name;
                     item.CpuPercent = Math.Round(cpuPct, 1);
                     item.RamMb = Math.Round(ramMb, 1);
+                    item.DiskIoKbPerSec = Math.Round(diskIoKb, 1);
                     item.PriorityText = prioText;
                     item.CpuCapPercent = cpuReducer.GetCpuCapPercent(pid);
                     item.EcoQoS = cpuReducer.IsEcoQoSActive(pid);
@@ -149,6 +170,13 @@ namespace SystemReduct.Services
             }
             foreach (int pid in stale) _prevSamples.Remove(pid);
 
+            List<int> staleIo = new List<int>();
+            foreach (int pid in _prevIoSamples.Keys)
+            {
+                if (!seen.Contains(pid)) staleIo.Add(pid);
+            }
+            foreach (int pid in staleIo) _prevIoSamples.Remove(pid);
+
             list.Sort(delegate(ProcessItem a, ProcessItem b)
             {
                 int cmp = b.CpuPercent.CompareTo(a.CpuPercent);
@@ -157,6 +185,49 @@ namespace SystemReduct.Services
             });
 
             return list;
+        }
+
+        /// <summary>
+        /// Mede taxa de leitura + escrita de disco por processo via Win32 GetProcessIoCounters.
+        /// </summary>
+        private double SampleProcessDiskIoKb(int pid, DateTime now)
+        {
+            if (pid <= 4) return 0;
+            IntPtr hProc = Kernel32Api.OpenProcess(Kernel32Api.PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
+            if (hProc == IntPtr.Zero) return 0;
+
+            try
+            {
+                Kernel32Api.IO_COUNTERS counters;
+                if (!Kernel32Api.GetProcessIoCounters(hProc, out counters)) return 0;
+
+                ulong totalBytes = counters.ReadTransferCount + counters.WriteTransferCount;
+                double kbPerSec = 0;
+
+                IoSample prev;
+                if (_prevIoSamples.TryGetValue(pid, out prev))
+                {
+                    double elapsedSec = (now - prev.Time).TotalSeconds;
+                    if (elapsedSec > 0.1 && totalBytes >= prev.TotalBytes)
+                    {
+                        kbPerSec = ((totalBytes - prev.TotalBytes) / 1024.0) / elapsedSec;
+                    }
+                }
+
+                IoSample next = new IoSample();
+                next.TotalBytes = totalBytes;
+                next.Time = now;
+                _prevIoSamples[pid] = next;
+                return kbPerSec;
+            }
+            catch
+            {
+                return 0;
+            }
+            finally
+            {
+                Kernel32Api.CloseHandle(hProc);
+            }
         }
 
         private static string TranslatePriority(ProcessPriorityClass prio)

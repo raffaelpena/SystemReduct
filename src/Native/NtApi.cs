@@ -10,7 +10,8 @@ namespace SystemReduct.Native
     /// </summary>
     public static class NtApi
     {
-        // Classes de NtSetSystemInformation usadas pelo Mem Reduct
+        // Classes de NtQuerySystemInformation / NtSetSystemInformation
+        public const int SystemProcessorPerformanceInformation = 8;        // 0x08 (CPU por nucleo)
         public const int SystemFileCacheInformation = 21;                  // 0x15
         public const int SystemMemoryListInformation = 80;                 // 0x50
         public const int SystemCombinePhysicalMemoryInformation = 130;     // 0x82 (Win10+)
@@ -54,6 +55,40 @@ namespace SystemReduct.Native
             public UIntPtr PagesCombined;
             public uint Flags;
         }
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION
+        {
+            public long IdleTime;
+            public long KernelTime;
+            public long UserTime;
+            public long DpcTime;
+            public long InterruptTime;
+            public uint InterruptCount;
+            public uint Reserved;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct SYSTEM_MEMORY_LIST_INFORMATION
+        {
+            public UIntPtr ZeroPageCount;
+            public UIntPtr FreePageCount;
+            public UIntPtr ModifiedPageCount;
+            public UIntPtr ModifiedNoWritePageCount;
+            public UIntPtr BadPageCount;
+            [MarshalAs(UnmanagedType.ByValArray, SizeConst = 8)]
+            public UIntPtr[] PageCountByPriority;
+            [MarshalAs(UnmanagedType.ByValArray, SizeConst = 8)]
+            public UIntPtr[] RepurposedPagesByPriority;
+            public UIntPtr ModifiedPageCountPageFile;
+        }
+
+        [DllImport("ntdll.dll")]
+        public static extern int NtQuerySystemInformation(
+            int SystemInformationClass,
+            IntPtr SystemInformation,
+            int SystemInformationLength,
+            out int ReturnLength);
 
         [DllImport("ntdll.dll")]
         public static extern int NtSetSystemInformation(

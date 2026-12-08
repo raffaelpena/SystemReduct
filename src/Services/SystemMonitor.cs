@@ -19,14 +19,27 @@ namespace SystemReduct.Services
         public string CpuName { get; set; }
         public string ActivePowerPlan { get; set; }
         public Guid ActivePowerPlanGuid { get; set; }
+        public double[] CoreCpuPercents { get; set; }
+        public uint CpuCurrentMhz { get; set; }
+        public uint CpuMaxMhz { get; set; }
 
-        // RAM
+        // RAM + Telemetria de Kernel (RAMMap / Monitor de Recursos)
         public double RamPercent { get; set; }
         public double RamUsedGb { get; set; }
         public double RamTotalGb { get; set; }
         public double RamFreeGb { get; set; }
         public double CommitUsedGb { get; set; }
         public double CommitTotalGb { get; set; }
+        public bool HasKernelMemoryLists { get; set; }
+        public double RamActiveMb { get; set; }
+        public double RamModifiedMb { get; set; }
+        public double RamStandbyMb { get; set; }
+        public double RamFreeRealMb { get; set; }
+        public double SystemCacheMb { get; set; }
+        public double KernelPoolMb { get; set; }
+        public uint HandleCount { get; set; }
+        public uint ThreadCount { get; set; }
+        public uint ProcessCount { get; set; }
 
         // Disco
         public double DiskActivePercent { get; set; }
@@ -74,6 +87,8 @@ namespace SystemReduct.Services
         private ulong _prevKernel;
         private ulong _prevUser;
         private bool _hasCpuSample;
+
+        private NtApi.SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION[] _prevCoreSamples;
 
         private long _prevNetRecv;
         private long _prevNetSent;
@@ -337,13 +352,20 @@ namespace SystemReduct.Services
             snap.GpuName = _gpuName;
             snap.GpuVramTotalGb = _gpuVramGb;
 
-            // --- CPU (GetSystemTimes - nativo Win32, sem overhead) ---
+            // --- CPU (GetSystemTimes + NtQuerySystemInformation por nucleo + CallNtPowerInformation MHz) ---
             snap.CpuPercent = SampleCpuPercent();
+            snap.CoreCpuPercents = SamplePerCoreCpu();
+            uint curMhz, maxMhz;
+            if (PowerApi.GetCpuFrequencies(out curMhz, out maxMhz))
+            {
+                snap.CpuCurrentMhz = curMhz;
+                snap.CpuMaxMhz = maxMhz;
+            }
             Guid powerGuid = PowerApi.GetActivePowerScheme();
             snap.ActivePowerPlanGuid = powerGuid;
             snap.ActivePowerPlan = PowerApi.GetPowerSchemeName(powerGuid);
 
-            // --- RAM (GlobalMemoryStatusEx) ---
+            // --- RAM (GlobalMemoryStatusEx + GetPerformanceInfo + SystemMemoryListInformation) ---
             Kernel32Api.MEMORYSTATUSEX mem = new Kernel32Api.MEMORYSTATUSEX();
             mem.dwLength = (uint)Marshal.SizeOf(typeof(Kernel32Api.MEMORYSTATUSEX));
             if (Kernel32Api.GlobalMemoryStatusEx(ref mem))
@@ -360,6 +382,7 @@ namespace SystemReduct.Services
                 snap.CommitTotalGb = pageTotal;
                 snap.CommitUsedGb = Math.Max(0, pageTotal - pageAvail);
             }
+            SampleMemoryBreakdown(snap);
 
             // --- DISCO ---
             if (_countersReady && _diskTimeCounter != null)
@@ -472,6 +495,134 @@ namespace SystemReduct.Services
 
             double busy = (double)(total - idleDelta) / (double)total * 100.0;
             return Clamp(busy, 0, 100);
+        }
+
+        /// <summary>
+        /// Le o uso individual de cada nucleo logico via NtQuerySystemInformation(SystemProcessorPerformanceInformation).
+        /// </summary>
+        private double[] SamplePerCoreCpu()
+        {
+            int cores = Math.Max(1, Environment.ProcessorCount);
+            double[] result = new double[cores];
+
+            int structSize = Marshal.SizeOf(typeof(NtApi.SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION));
+            int bufSize = structSize * cores;
+            IntPtr ptr = Marshal.AllocHGlobal(bufSize);
+            try
+            {
+                int retLen;
+                int status = NtApi.NtQuerySystemInformation(NtApi.SystemProcessorPerformanceInformation, ptr, bufSize, out retLen);
+                if (!NtApi.IsSuccess(status)) return result;
+
+                NtApi.SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION[] current = new NtApi.SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION[cores];
+                for (int i = 0; i < cores; i++)
+                {
+                    IntPtr elemPtr = new IntPtr(ptr.ToInt64() + (i * structSize));
+                    current[i] = (NtApi.SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION)
+                        Marshal.PtrToStructure(elemPtr, typeof(NtApi.SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION));
+                }
+
+                if (_prevCoreSamples != null && _prevCoreSamples.Length == cores)
+                {
+                    for (int i = 0; i < cores; i++)
+                    {
+                        long idleDelta = current[i].IdleTime - _prevCoreSamples[i].IdleTime;
+                        long kernelDelta = current[i].KernelTime - _prevCoreSamples[i].KernelTime;
+                        long userDelta = current[i].UserTime - _prevCoreSamples[i].UserTime;
+                        long totalDelta = kernelDelta + userDelta;
+                        if (totalDelta > 0)
+                        {
+                            double pct = (double)(totalDelta - idleDelta) / (double)totalDelta * 100.0;
+                            result[i] = Clamp(pct, 0, 100);
+                        }
+                    }
+                }
+
+                _prevCoreSamples = current;
+            }
+            catch
+            {
+            }
+            finally
+            {
+                Marshal.FreeHGlobal(ptr);
+            }
+
+            return result;
+        }
+
+        /// <summary>
+        /// Coleta composicao real da RAM (Em Uso, Modificada, Standby/Em Espera, Livre) via NtQuerySystemInformation
+        /// + contadores globais de Cache, Kernel, Handles e Threads via GetPerformanceInfo.
+        /// </summary>
+        private void SampleMemoryBreakdown(SystemSnapshot snap)
+        {
+            double pageMb = Environment.SystemPageSize / (1024.0 * 1024.0);
+
+            // 1. GetPerformanceInfo (funciona mesmo sem Admin!)
+            Kernel32Api.PERFORMANCE_INFORMATION perf = new Kernel32Api.PERFORMANCE_INFORMATION();
+            uint perfSize = (uint)Marshal.SizeOf(typeof(Kernel32Api.PERFORMANCE_INFORMATION));
+            if (Kernel32Api.GetPerformanceInfo(out perf, perfSize))
+            {
+                double psMb = perf.PageSize.ToUInt64() / (1024.0 * 1024.0);
+                if (psMb > 0) pageMb = psMb;
+
+                snap.SystemCacheMb = perf.SystemCache.ToUInt64() * pageMb;
+                snap.KernelPoolMb = perf.KernelTotal.ToUInt64() * pageMb;
+                snap.HandleCount = perf.HandleCount;
+                snap.ThreadCount = perf.ThreadCount;
+                snap.ProcessCount = perf.ProcessCount;
+            }
+
+            // 2. NtQuerySystemInformation(SystemMemoryListInformation) -> Standby / Modified / Free reais (requer Admin)
+            int memListSize = Marshal.SizeOf(typeof(NtApi.SYSTEM_MEMORY_LIST_INFORMATION));
+            IntPtr ptr = Marshal.AllocHGlobal(memListSize);
+            try
+            {
+                int retLen;
+                int status = NtApi.NtQuerySystemInformation(NtApi.SystemMemoryListInformation, ptr, memListSize, out retLen);
+                if (NtApi.IsSuccess(status))
+                {
+                    NtApi.SYSTEM_MEMORY_LIST_INFORMATION info = (NtApi.SYSTEM_MEMORY_LIST_INFORMATION)
+                        Marshal.PtrToStructure(ptr, typeof(NtApi.SYSTEM_MEMORY_LIST_INFORMATION));
+
+                    ulong standbyPages = 0;
+                    if (info.PageCountByPriority != null)
+                    {
+                        for (int i = 0; i < info.PageCountByPriority.Length; i++)
+                        {
+                            standbyPages += info.PageCountByPriority[i].ToUInt64();
+                        }
+                    }
+
+                    ulong modifiedPages = info.ModifiedPageCount.ToUInt64() + info.ModifiedNoWritePageCount.ToUInt64();
+                    ulong freePages = info.FreePageCount.ToUInt64() + info.ZeroPageCount.ToUInt64();
+
+                    double totalMb = snap.RamTotalGb * 1024.0;
+                    snap.RamStandbyMb = standbyPages * pageMb;
+                    snap.RamModifiedMb = modifiedPages * pageMb;
+                    snap.RamFreeRealMb = freePages * pageMb;
+                    snap.RamActiveMb = Math.Max(0, totalMb - snap.RamStandbyMb - snap.RamModifiedMb - snap.RamFreeRealMb);
+                    snap.HasKernelMemoryLists = true;
+                    return;
+                }
+            }
+            catch
+            {
+            }
+            finally
+            {
+                Marshal.FreeHGlobal(ptr);
+            }
+
+            // Fallback sem Admin: estima Standby a partir do SystemCache / Disponivel
+            double totalFallbackMb = snap.RamTotalGb * 1024.0;
+            double availFallbackMb = snap.RamFreeGb * 1024.0;
+            snap.RamActiveMb = Math.Max(0, totalFallbackMb - availFallbackMb);
+            snap.RamStandbyMb = Math.Min(availFallbackMb, snap.SystemCacheMb);
+            snap.RamModifiedMb = 0;
+            snap.RamFreeRealMb = Math.Max(0, availFallbackMb - snap.RamStandbyMb);
+            snap.HasKernelMemoryLists = false;
         }
 
         private void SampleNetwork(SystemSnapshot snap)
