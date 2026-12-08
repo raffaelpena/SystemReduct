@@ -1,0 +1,1343 @@
+using System;
+using System.Collections.Generic;
+using System.Collections.ObjectModel;
+using System.Diagnostics;
+using System.Drawing;
+using System.Threading;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Data;
+using System.Windows.Media;
+using System.Windows.Threading;
+using SystemReduct.Native;
+using SystemReduct.Services;
+using Forms = System.Windows.Forms;
+
+namespace SystemReduct.UI
+{
+    public class MainWindow : Window
+    {
+        private readonly SystemMonitor _monitor = new SystemMonitor();
+        private readonly MemoryReducer _memoryReducer = new MemoryReducer();
+        private readonly CpuReducer _cpuReducer = new CpuReducer();
+        private readonly DiskNetworkReducer _diskNetReducer = new DiskNetworkReducer();
+        private readonly ProcessCatalog _processCatalog = new ProcessCatalog();
+
+        private readonly DispatcherTimer _uiTimer = new DispatcherTimer();
+        private readonly Dictionary<string, UIElement> _views = new Dictionary<string, UIElement>();
+        private readonly Dictionary<string, Button> _navButtons = new Dictionary<string, Button>();
+
+        private Grid _contentHost;
+        private TextBlock _statusBanner;
+
+        // Overview widgets
+        private GaugeControl _cpuGauge;
+        private GaugeControl _ramGauge;
+        private GaugeControl _diskGauge;
+        private GaugeControl _gpuGauge;
+        private GaugeControl _netGauge;
+
+        private SparklineCanvas _cpuSpark;
+        private SparklineCanvas _ramSpark;
+        private SparklineCanvas _diskSpark;
+        private SparklineCanvas _gpuSpark;
+        private SparklineCanvas _netSpark;
+
+        private TextBlock _cpuCardSub;
+        private TextBlock _ramCardSub;
+        private TextBlock _diskCardSub;
+        private TextBlock _gpuCardSub;
+        private TextBlock _netCardSub;
+
+        // RAM tab widgets
+        private CheckBox _cbWorkingSets;
+        private CheckBox _cbFileCache;
+        private CheckBox _cbStandby;
+        private CheckBox _cbLowStandby;
+        private CheckBox _cbModified;
+        private CheckBox _cbCombine;
+        private CheckBox _cbRegistry;
+        private CheckBox _cbAutoCleanRam;
+        private Slider _sliderAutoRam;
+        private TextBlock _txtAutoRamLabel;
+        private TextBlock _txtRamSessionFreed;
+        private TextBlock _txtRamLiveDetail;
+        private double _sessionFreedMb;
+        private DateTime _lastAutoRamClean = DateTime.MinValue;
+
+        // CPU tab widgets
+        private CheckBox _cbProBalance;
+        private Slider _sliderProBalance;
+        private TextBlock _txtProBalanceLabel;
+        private TextBlock _txtProBalanceStatus;
+        private TextBlock _txtCpuPowerActive;
+        private Button _btnPowerSaver;
+        private Button _btnPowerBalanced;
+        private Button _btnPowerHigh;
+
+        // Processes tab widgets
+        private DataGrid _procGrid;
+        private TextBox _txtProcFilter;
+        private CheckBox _cbHideSystem;
+        private TextBlock _txtProcCount;
+        private List<ProcessItem> _latestProcesses = new List<ProcessItem>();
+
+        // Disk/GPU/Net tab widgets
+        private TextBlock _txtDiskDetail;
+        private ProgressBar _pbDriveC;
+        private TextBlock _txtGpuDetail;
+        private TextBlock _txtNetDetail;
+
+        // API Log tab widgets
+        private DataGrid _logGrid;
+        private readonly ObservableCollection<ApiLogEntry> _logItems = new ObservableCollection<ApiLogEntry>();
+
+        // System Tray
+        private Forms.NotifyIcon _trayIcon;
+        private Icon _currentTrayIconHandle;
+        private int _tickCounter;
+        private bool _isCapturing;
+
+        public MainWindow()
+        {
+            Title = "SystemReduct — Otimizador & Estudo de Recursos do Windows";
+            Width = 1140;
+            Height = 720;
+            MinWidth = 960;
+            MinHeight = 620;
+            WindowStartupLocation = WindowStartupLocation.CenterScreen;
+            Background = Theme.BgWindow;
+            Foreground = Theme.TextPrimary;
+            FontFamily = Theme.FontUi;
+
+            BuildLayout();
+            InitTrayIcon();
+
+            ApiLogger.OnEntryAdded += HandleApiLogAdded;
+            _memoryReducer.EnsurePrivileges();
+
+            _uiTimer.Interval = TimeSpan.FromMilliseconds(1000);
+            _uiTimer.Tick += OnMonitorTick;
+            _uiTimer.Start();
+
+            // Primeira coleta imediata
+            TriggerCaptureAsync();
+
+            Closing += OnWindowClosing;
+        }
+
+        private void BuildLayout()
+        {
+            Grid root = new Grid();
+            root.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(225) });
+            root.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+
+            // --- SIDEBAR ---
+            Border sidebar = new Border();
+            sidebar.Background = Theme.BgSidebar;
+            sidebar.BorderBrush = Theme.BorderSubtle;
+            sidebar.BorderThickness = new Thickness(0, 0, 1, 0);
+            sidebar.Padding = new Thickness(14, 18, 14, 16);
+
+            DockPanel sideDock = new DockPanel();
+            sideDock.LastChildFill = true;
+
+            // Brand header
+            StackPanel brand = new StackPanel();
+            brand.Margin = new Thickness(6, 0, 6, 18);
+            TextBlock appTitle = new TextBlock();
+            appTitle.Text = "SystemReduct";
+            appTitle.FontSize = 20;
+            appTitle.FontWeight = FontWeights.Bold;
+            appTitle.Foreground = Theme.TextPrimary;
+            brand.Children.Add(appTitle);
+
+            TextBlock appSub = new TextBlock();
+            appSub.Text = "CPU • RAM • Disco • GPU • Rede";
+            appSub.FontSize = 11;
+            appSub.Foreground = Theme.TextSecondary;
+            appSub.Margin = new Thickness(0, 3, 0, 0);
+            brand.Children.Add(appSub);
+            DockPanel.SetDock(brand, Dock.Top);
+            sideDock.Children.Add(brand);
+
+            // Bottom admin badge & tray button
+            StackPanel bottomBox = new StackPanel();
+            bottomBox.Margin = new Thickness(2, 12, 2, 0);
+
+            bool isAdmin = MemoryReducer.IsAdministrator();
+            Border adminPill = new Border();
+            adminPill.Background = isAdmin ? Theme.BrushFromHex("#123524") : Theme.BrushFromHex("#3B2611");
+            adminPill.BorderBrush = isAdmin ? Theme.AccentSuccess : Theme.AccentDisk;
+            adminPill.BorderThickness = new Thickness(1);
+            adminPill.CornerRadius = new CornerRadius(6);
+            adminPill.Padding = new Thickness(10, 7, 10, 7);
+            adminPill.Margin = new Thickness(0, 0, 0, 8);
+
+            StackPanel adminStack = new StackPanel();
+            TextBlock adminTxt = new TextBlock();
+            adminTxt.Text = isAdmin ? "Modo Administrador" : "Modo Usuario";
+            adminTxt.FontSize = 12;
+            adminTxt.FontWeight = FontWeights.SemiBold;
+            adminTxt.Foreground = isAdmin ? Theme.AccentSuccess : Theme.AccentDisk;
+            adminStack.Children.Add(adminTxt);
+
+            TextBlock adminHint = new TextBlock();
+            adminHint.Text = isAdmin
+                ? "APIs de kernel liberadas"
+                : "Eleve para Standby List e Cache";
+            adminHint.FontSize = 10.5;
+            adminHint.Foreground = Theme.TextSecondary;
+            adminHint.TextWrapping = TextWrapping.Wrap;
+            adminStack.Children.Add(adminHint);
+            adminPill.Child = adminStack;
+            bottomBox.Children.Add(adminPill);
+
+            if (!isAdmin)
+            {
+                Button btnElevate = Theme.CreateAccentButton("Reiniciar como Admin", Theme.AccentDisk, delegate
+                {
+                    RestartAsAdministrator();
+                });
+                btnElevate.Margin = new Thickness(0, 0, 0, 8);
+                btnElevate.Padding = new Thickness(10, 7, 10, 7);
+                btnElevate.FontSize = 12;
+                bottomBox.Children.Add(btnElevate);
+            }
+
+            Button btnTray = Theme.CreateGhostButton("Minimizar para Bandeja", delegate
+            {
+                Hide();
+                ShowTrayBalloon("SystemReduct", "Rodando na bandeja do sistema. Clique duas vezes no icone para abrir.");
+            });
+            btnTray.FontSize = 11.5;
+            bottomBox.Children.Add(btnTray);
+
+            DockPanel.SetDock(bottomBox, Dock.Bottom);
+            sideDock.Children.Add(bottomBox);
+
+            // Nav menu
+            StackPanel navList = new StackPanel();
+            AddNavButton(navList, "overview", "Visao Geral");
+            AddNavButton(navList, "ram", "Memoria RAM");
+            AddNavButton(navList, "cpu", "CPU & Energia");
+            AddNavButton(navList, "processes", "Processos");
+            AddNavButton(navList, "hardware", "Disco, GPU & Rede");
+            AddNavButton(navList, "apilog", "Log de APIs (Estudo)");
+            sideDock.Children.Add(navList);
+
+            sidebar.Child = sideDock;
+            Grid.SetColumn(sidebar, 0);
+            root.Children.Add(sidebar);
+
+            // --- MAIN CONTENT AREA ---
+            DockPanel mainDock = new DockPanel();
+            mainDock.LastChildFill = true;
+
+            // Bottom status bar
+            Border statusBar = new Border();
+            statusBar.Background = Theme.BgSidebar;
+            statusBar.BorderBrush = Theme.BorderSubtle;
+            statusBar.BorderThickness = new Thickness(0, 1, 0, 0);
+            statusBar.Padding = new Thickness(18, 8, 18, 8);
+            _statusBanner = new TextBlock();
+            _statusBanner.Text = "Pronto. Todas as chamadas Win32/NT ficam registradas na aba 'Log de APIs (Estudo)'.";
+            _statusBanner.FontSize = 12;
+            _statusBanner.Foreground = Theme.TextSecondary;
+            statusBar.Child = _statusBanner;
+            DockPanel.SetDock(statusBar, Dock.Bottom);
+            mainDock.Children.Add(statusBar);
+
+            _contentHost = new Grid();
+            _contentHost.Margin = new Thickness(22, 18, 22, 16);
+            mainDock.Children.Add(_contentHost);
+
+            Grid.SetColumn(mainDock, 1);
+            root.Children.Add(mainDock);
+
+            // Constroi todas as telas
+            _views["overview"] = BuildOverviewView();
+            _views["ram"] = BuildRamView();
+            _views["cpu"] = BuildCpuView();
+            _views["processes"] = BuildProcessesView();
+            _views["hardware"] = BuildHardwareView();
+            _views["apilog"] = BuildApiLogView();
+
+            NavigateTo("overview");
+            Content = root;
+        }
+
+        private void AddNavButton(StackPanel panel, string key, string label)
+        {
+            Button btn = new Button();
+            btn.Content = label;
+            btn.HorizontalContentAlignment = HorizontalAlignment.Left;
+            btn.Background = System.Windows.Media.Brushes.Transparent;
+            btn.Foreground = Theme.TextSecondary;
+            btn.BorderThickness = new Thickness(0);
+            btn.FontSize = 13.5;
+            btn.FontWeight = FontWeights.Medium;
+            btn.Padding = new Thickness(12, 10, 12, 10);
+            btn.Margin = new Thickness(0, 2, 0, 2);
+            btn.Cursor = System.Windows.Input.Cursors.Hand;
+            btn.Template = Theme.CreateRoundedButtonTemplate(7);
+            btn.Click += delegate { NavigateTo(key); };
+            panel.Children.Add(btn);
+            _navButtons[key] = btn;
+        }
+
+        private void NavigateTo(string key)
+        {
+            _contentHost.Children.Clear();
+            UIElement view;
+            if (_views.TryGetValue(key, out view))
+            {
+                _contentHost.Children.Add(view);
+            }
+
+            foreach (KeyValuePair<string, Button> kv in _navButtons)
+            {
+                bool active = kv.Key == key;
+                kv.Value.Background = active ? Theme.BrushFromHex("#1D2A3F") : System.Windows.Media.Brushes.Transparent;
+                kv.Value.Foreground = active ? Theme.AccentCpu : Theme.TextSecondary;
+                kv.Value.FontWeight = active ? FontWeights.SemiBold : FontWeights.Medium;
+            }
+        }
+
+        // =========================================================================
+        // 1. VISAO GERAL (DASHBOARD)
+        // =========================================================================
+        private UIElement BuildOverviewView()
+        {
+            ScrollViewer scroll = new ScrollViewer();
+            scroll.VerticalScrollBarVisibility = ScrollBarVisibility.Auto;
+
+            StackPanel root = new StackPanel();
+
+            // Top bar
+            DockPanel header = new DockPanel();
+            header.Margin = new Thickness(0, 0, 0, 18);
+
+            Button btnOptAll = Theme.CreateAccentButton("Otimizar Tudo Agora", Theme.AccentPrimary, delegate
+            {
+                RunOptimizeAll();
+            });
+            DockPanel.SetDock(btnOptAll, Dock.Right);
+            header.Children.Add(btnOptAll);
+
+            Button btnQuickRam = Theme.CreateGhostButton("Limpar RAM", delegate
+            {
+                RunRamClean();
+            });
+            btnQuickRam.Margin = new Thickness(0, 0, 10, 0);
+            DockPanel.SetDock(btnQuickRam, Dock.Right);
+            header.Children.Add(btnQuickRam);
+
+            StackPanel titles = new StackPanel();
+            titles.Children.Add(Theme.CreateHeading("Visao Geral do Sistema", 22));
+            titles.Children.Add(Theme.CreateSubtext("Monitoramento ao vivo de todos os componentes com otimizacao por APIs nativas do Windows.", 12.5));
+            header.Children.Add(titles);
+            root.Children.Add(header);
+
+            // Row 1: CPU & RAM cards (larger)
+            Grid row1 = new Grid();
+            row1.Margin = new Thickness(0, 0, 0, 14);
+            row1.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            row1.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(14) });
+            row1.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+
+            _cpuGauge = new GaugeControl(92, 8, Theme.AccentCpu, "CPU");
+            _cpuSpark = new SparklineCanvas(Theme.ColorFromHex("#38BDF8"), 68);
+            _cpuCardSub = Theme.CreateSubtext("Carregando...", 12);
+            Border cpuCard = BuildMetricCard("Processador (CPU)", Theme.AccentCpu, _cpuGauge, _cpuSpark, _cpuCardSub, "Abrir CPU", delegate { NavigateTo("cpu"); });
+            Grid.SetColumn(cpuCard, 0);
+            row1.Children.Add(cpuCard);
+
+            _ramGauge = new GaugeControl(92, 8, Theme.AccentRam, "RAM");
+            _ramSpark = new SparklineCanvas(Theme.ColorFromHex("#A78BFA"), 68);
+            _ramCardSub = Theme.CreateSubtext("Carregando...", 12);
+            Border ramCard = BuildMetricCard("Memoria RAM", Theme.AccentRam, _ramGauge, _ramSpark, _ramCardSub, "Limpar RAM", delegate { RunRamClean(); });
+            Grid.SetColumn(ramCard, 2);
+            row1.Children.Add(ramCard);
+
+            root.Children.Add(row1);
+
+            // Row 2: Disk, GPU, Network cards
+            Grid row2 = new Grid();
+            row2.Margin = new Thickness(0, 0, 0, 14);
+            row2.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            row2.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(14) });
+            row2.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            row2.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(14) });
+            row2.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+
+            _diskGauge = new GaugeControl(78, 7, Theme.AccentDisk, "DISCO");
+            _diskSpark = new SparklineCanvas(Theme.ColorFromHex("#F59E0B"), 56);
+            _diskCardSub = Theme.CreateSubtext("Carregando...", 11.5);
+            Border diskCard = BuildMetricCard("Disco / I/O", Theme.AccentDisk, _diskGauge, _diskSpark, _diskCardSub, "Temp", delegate { RunCleanTemp(); });
+            Grid.SetColumn(diskCard, 0);
+            row2.Children.Add(diskCard);
+
+            _gpuGauge = new GaugeControl(78, 7, Theme.AccentGpu, "GPU");
+            _gpuSpark = new SparklineCanvas(Theme.ColorFromHex("#34D399"), 56);
+            _gpuCardSub = Theme.CreateSubtext("Carregando...", 11.5);
+            Border gpuCard = BuildMetricCard("Placa de Video", Theme.AccentGpu, _gpuGauge, _gpuSpark, _gpuCardSub, "Detalhes", delegate { NavigateTo("hardware"); });
+            Grid.SetColumn(gpuCard, 2);
+            row2.Children.Add(gpuCard);
+
+            _netGauge = new GaugeControl(78, 7, Theme.AccentNet, "REDE");
+            _netSpark = new SparklineCanvas(Theme.ColorFromHex("#FB7185"), 56);
+            _netCardSub = Theme.CreateSubtext("Carregando...", 11.5);
+            Border netCard = BuildMetricCard("Rede", Theme.AccentNet, _netGauge, _netSpark, _netCardSub, "Flush DNS", delegate { RunFlushDns(); });
+            Grid.SetColumn(netCard, 4);
+            row2.Children.Add(netCard);
+
+            root.Children.Add(row2);
+
+            // Educational quick-architecture card
+            StackPanel eduStack = new StackPanel();
+            eduStack.Children.Add(Theme.CreateHeading("Como este projeto traduz o Mem Reduct para todos os componentes", 14));
+            TextBlock eduText = Theme.CreateSubtext(
+                "• RAM: NtSetSystemInformation (ntdll.dll) limpa Working Sets, Standby List e System File Cache — exatamente o nucleo do Mem Reduct.\n" +
+                "• CPU: Nao se 'limpa' uso de CPU; controla-se com EcoQoS (ProcessPowerThrottling), teto rigido via Job Objects (JobObjectCpuRateControlInformation) e ProBalance.\n" +
+                "• Disco & Rede: NtSetInformationProcess(ProcessIoPriority) evita gargalo de SSD/HD em segundo plano, e DnsFlushResolverCache limpa o resolver DNS.",
+                12);
+            eduText.Margin = new Thickness(0, 8, 0, 0);
+            eduText.LineHeight = 20;
+            eduStack.Children.Add(eduText);
+            root.Children.Add(Theme.CreateCard(eduStack));
+
+            scroll.Content = root;
+            return scroll;
+        }
+
+        private Border BuildMetricCard(
+            string title,
+            SolidColorBrush accent,
+            GaugeControl gauge,
+            SparklineCanvas spark,
+            TextBlock subtext,
+            string actionLabel,
+            RoutedEventHandler actionClick)
+        {
+            StackPanel sp = new StackPanel();
+
+            DockPanel top = new DockPanel();
+            top.Margin = new Thickness(0, 0, 0, 10);
+
+            Button actBtn = Theme.CreateGhostButton(actionLabel, actionClick);
+            actBtn.Padding = new Thickness(9, 4, 9, 4);
+            actBtn.FontSize = 11;
+            DockPanel.SetDock(actBtn, Dock.Right);
+            top.Children.Add(actBtn);
+
+            StackPanel titleRow = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+            Border dot = new Border
+            {
+                Width = 9,
+                Height = 9,
+                CornerRadius = new CornerRadius(5),
+                Background = accent,
+                Margin = new Thickness(0, 0, 8, 0)
+            };
+            titleRow.Children.Add(dot);
+            titleRow.Children.Add(Theme.CreateHeading(title, 14));
+            top.Children.Add(titleRow);
+            sp.Children.Add(top);
+
+            DockPanel mid = new DockPanel();
+            mid.Margin = new Thickness(0, 0, 0, 10);
+            gauge.Margin = new Thickness(0, 0, 14, 0);
+            DockPanel.SetDock(gauge, Dock.Left);
+            mid.Children.Add(gauge);
+
+            subtext.VerticalAlignment = VerticalAlignment.Center;
+            mid.Children.Add(subtext);
+            sp.Children.Add(mid);
+
+            Border sparkBox = new Border();
+            sparkBox.Background = Theme.BgInput;
+            sparkBox.BorderBrush = Theme.BorderSubtle;
+            sparkBox.BorderThickness = new Thickness(1);
+            sparkBox.CornerRadius = new CornerRadius(6);
+            sparkBox.Padding = new Thickness(4, 2, 4, 2);
+            sparkBox.Child = spark;
+            sp.Children.Add(sparkBox);
+
+            return Theme.CreateCard(sp, new Thickness(14));
+        }
+
+        // =========================================================================
+        // 2. MEMORIA RAM (ESTILO MEM REDUCT)
+        // =========================================================================
+        private UIElement BuildRamView()
+        {
+            ScrollViewer scroll = new ScrollViewer { VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
+            StackPanel root = new StackPanel();
+
+            DockPanel header = new DockPanel { Margin = new Thickness(0, 0, 0, 16) };
+            Button btnClean = Theme.CreateAccentButton("Limpar Memoria Agora", Theme.AccentRam, delegate { RunRamClean(); });
+            DockPanel.SetDock(btnClean, Dock.Right);
+            header.Children.Add(btnClean);
+
+            StackPanel titles = new StackPanel();
+            titles.Children.Add(Theme.CreateHeading("Reducao de Memoria RAM (Motor estilo Mem Reduct)", 21));
+            titles.Children.Add(Theme.CreateSubtext("Selecione quais listas internas do Gerenciador de Memoria do Windows deseja limpar via ntdll.dll.", 12.5));
+            header.Children.Add(titles);
+            root.Children.Add(header);
+
+            // Live stats card
+            StackPanel statsSp = new StackPanel();
+            _txtRamLiveDetail = Theme.CreateHeading("RAM Fisica: carregando...", 15);
+            statsSp.Children.Add(_txtRamLiveDetail);
+            _txtRamSessionFreed = Theme.CreateSubtext("Total liberado nesta sessao: 0,0 MB", 12.5);
+            _txtRamSessionFreed.Margin = new Thickness(0, 5, 0, 0);
+            statsSp.Children.Add(_txtRamSessionFreed);
+            Border statsCard = Theme.CreateCard(statsSp);
+            statsCard.Margin = new Thickness(0, 0, 0, 14);
+            root.Children.Add(statsCard);
+
+            // Checkboxes card
+            StackPanel optSp = new StackPanel();
+            optSp.Children.Add(Theme.CreateHeading("Areas de Memoria (NtSetSystemInformation)", 14.5));
+            TextBlock warn = Theme.CreateSubtext("Dica: Working Sets + System File Cache + Standby List + Combine Memory sao a combinacao padrao recomendada.", 11.5);
+            warn.Margin = new Thickness(0, 4, 0, 10);
+            optSp.Children.Add(warn);
+
+            _cbWorkingSets = Theme.CreateStyledCheckBox("Working Sets (MemoryEmptyWorkingSets + EmptyWorkingSet)", "Remove paginas inativas dos conjuntos de trabalho dos processos (funciona parcialmente mesmo sem Admin).", true);
+            _cbFileCache = Theme.CreateStyledCheckBox("System File Cache (SystemFileCacheInformation)", "Reduz o cache de arquivos em RAM mantido pelo kernel (requer Admin + SeIncreaseQuotaPrivilege).", true);
+            _cbStandby = Theme.CreateStyledCheckBox("Standby List (MemoryPurgeStandbyList)", "Descarta paginas em espera prontas para reuso (requer Admin + SeProfileSingleProcessPrivilege).", true);
+            _cbLowStandby = Theme.CreateStyledCheckBox("Standby List sem prioridade (MemoryPurgeLowPriorityStandbyList)", "Alternativa mais suave: limpa apenas paginas de prioridade 0 (use se desmarcar Standby List completa).", false);
+            _cbModified = Theme.CreateStyledCheckBox("Modified Page List (MemoryFlushModifiedList — grava no disco)", "Forca gravacao de paginas modificadas para o disco antes de libera-las. Pode causar leve pico de disco.", false);
+            _cbCombine = Theme.CreateStyledCheckBox("Combine Memory Lists (SystemCombinePhysicalMemoryInformation)", "Mescla paginas fisicas identicas na RAM (Windows 10/11).", true);
+            _cbRegistry = Theme.CreateStyledCheckBox("Registry Cache (SystemRegistryReconciliationInformation)", "Limpa cache do Registro do Windows (Windows 8.1+).", true);
+
+            optSp.Children.Add(_cbWorkingSets);
+            optSp.Children.Add(_cbFileCache);
+            optSp.Children.Add(_cbStandby);
+            optSp.Children.Add(_cbLowStandby);
+            optSp.Children.Add(_cbModified);
+            optSp.Children.Add(_cbCombine);
+            optSp.Children.Add(_cbRegistry);
+
+            Border optCard = Theme.CreateCard(optSp);
+            optCard.Margin = new Thickness(0, 0, 0, 14);
+            root.Children.Add(optCard);
+
+            // Auto-clean card
+            StackPanel autoSp = new StackPanel();
+            autoSp.Children.Add(Theme.CreateHeading("Limpeza Automatica por Limite", 14.5));
+            _cbAutoCleanRam = Theme.CreateStyledCheckBox("Ativar limpeza automatica quando o uso de RAM ultrapassar o limite abaixo (cooldown de 60s)", null, false);
+            autoSp.Children.Add(_cbAutoCleanRam);
+
+            DockPanel sliderRow = new DockPanel { Margin = new Thickness(0, 8, 0, 0) };
+            _txtAutoRamLabel = Theme.CreateHeading("80%", 14);
+            _txtAutoRamLabel.Width = 54;
+            DockPanel.SetDock(_txtAutoRamLabel, Dock.Right);
+            sliderRow.Children.Add(_txtAutoRamLabel);
+
+            _sliderAutoRam = new Slider { Minimum = 50, Maximum = 95, Value = 80, TickFrequency = 5, IsSnapToTickEnabled = true, VerticalAlignment = VerticalAlignment.Center };
+            _sliderAutoRam.ValueChanged += delegate
+            {
+                _txtAutoRamLabel.Text = string.Format("{0:F0}%", _sliderAutoRam.Value);
+            };
+            sliderRow.Children.Add(_sliderAutoRam);
+            autoSp.Children.Add(sliderRow);
+
+            root.Children.Add(Theme.CreateCard(autoSp));
+
+            scroll.Content = root;
+            return scroll;
+        }
+
+        // =========================================================================
+        // 3. CPU & ENERGIA ("CPU REDUCT")
+        // =========================================================================
+        private UIElement BuildCpuView()
+        {
+            ScrollViewer scroll = new ScrollViewer { VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
+            StackPanel root = new StackPanel();
+
+            DockPanel header = new DockPanel { Margin = new Thickness(0, 0, 0, 16) };
+            Button btnMassEco = Theme.CreateAccentButton("EcoQoS em Apps de 2o Plano", Theme.AccentCpu, delegate
+            {
+                int n = _cpuReducer.OptimizeBackgroundCpu(_latestProcesses);
+                SetStatus(string.Format("CPU: {0} processo(s) em segundo plano colocados em Modo Eficiencia (EcoQoS).", n));
+                TriggerCaptureAsync();
+            });
+            DockPanel.SetDock(btnMassEco, Dock.Right);
+            header.Children.Add(btnMassEco);
+
+            StackPanel titles = new StackPanel();
+            titles.Children.Add(Theme.CreateHeading("CPU & Gerenciamento de Energia (CPU Reduct)", 21));
+            titles.Children.Add(Theme.CreateSubtext("Controle de picos em segundo plano (ProBalance), Modo Eficiencia (EcoQoS) e Planos de Energia.", 12.5));
+            header.Children.Add(titles);
+            root.Children.Add(header);
+
+            // ProBalance card
+            StackPanel pbSp = new StackPanel();
+            pbSp.Children.Add(Theme.CreateHeading("ProBalance Automatico (Protecao de Responsividade)", 15));
+            TextBlock pbDesc = Theme.CreateSubtext(
+                "Monitora processos em segundo plano. Se algum ultrapassar o limite de CPU configurado, reduz temporariamente a prioridade para BelowNormal (nunca toca na janela que voce esta usando nem em processos criticos do Windows) e restaura quando o pico passar.",
+                12);
+            pbDesc.Margin = new Thickness(0, 6, 0, 10);
+            pbSp.Children.Add(pbDesc);
+
+            _cbProBalance = Theme.CreateStyledCheckBox("Ativar ProBalance Automatico", null, false);
+            _cbProBalance.Checked += delegate
+            {
+                _cpuReducer.ProBalanceEnabled = true;
+                SetStatus("ProBalance ATIVADO (limite: " + _cpuReducer.ProBalanceThresholdPercent.ToString("F0") + "% CPU).");
+            };
+            _cbProBalance.Unchecked += delegate
+            {
+                _cpuReducer.ProBalanceEnabled = false;
+                _cpuReducer.RestoreAllProBalance();
+                SetStatus("ProBalance desativado; prioridades restauradas.");
+            };
+            pbSp.Children.Add(_cbProBalance);
+
+            DockPanel pbRow = new DockPanel { Margin = new Thickness(0, 8, 0, 8) };
+            _txtProBalanceLabel = Theme.CreateHeading("Limite: 22%", 13.5);
+            _txtProBalanceLabel.Width = 105;
+            DockPanel.SetDock(_txtProBalanceLabel, Dock.Right);
+            pbRow.Children.Add(_txtProBalanceLabel);
+
+            _sliderProBalance = new Slider { Minimum = 10, Maximum = 60, Value = 22, TickFrequency = 2, IsSnapToTickEnabled = true, VerticalAlignment = VerticalAlignment.Center };
+            _sliderProBalance.ValueChanged += delegate
+            {
+                _cpuReducer.ProBalanceThresholdPercent = _sliderProBalance.Value;
+                _txtProBalanceLabel.Text = string.Format("Limite: {0:F0}%", _sliderProBalance.Value);
+            };
+            pbRow.Children.Add(_sliderProBalance);
+            pbSp.Children.Add(pbRow);
+
+            _txtProBalanceStatus = Theme.CreateSubtext("Processos atualmente contidos pelo ProBalance: 0", 12);
+            pbSp.Children.Add(_txtProBalanceStatus);
+
+            Border pbCard = Theme.CreateCard(pbSp);
+            pbCard.Margin = new Thickness(0, 0, 0, 14);
+            root.Children.Add(pbCard);
+
+            // Power Plans card
+            StackPanel pwrSp = new StackPanel();
+            pwrSp.Children.Add(Theme.CreateHeading("Planos de Energia do Windows (powrprof.dll)", 15));
+            _txtCpuPowerActive = Theme.CreateSubtext("Plano ativo: detectando...", 12.5);
+            _txtCpuPowerActive.Margin = new Thickness(0, 4, 0, 12);
+            pwrSp.Children.Add(_txtCpuPowerActive);
+
+            Grid pwrGrid = new Grid();
+            pwrGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            pwrGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(12) });
+            pwrGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            pwrGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(12) });
+            pwrGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+
+            _btnPowerSaver = Theme.CreateGhostButton("Economia de Energia\n(Reduz clock e calor)", delegate
+            {
+                if (_cpuReducer.SwitchPowerPlan(PowerApi.PowerSaverGuid))
+                    SetStatus("Plano alterado para Economia de Energia.");
+                TriggerCaptureAsync();
+            });
+            _btnPowerSaver.Padding = new Thickness(12, 14, 12, 14);
+            Grid.SetColumn(_btnPowerSaver, 0);
+            pwrGrid.Children.Add(_btnPowerSaver);
+
+            _btnPowerBalanced = Theme.CreateGhostButton("Equilibrado\n(Padrao recomendado)", delegate
+            {
+                if (_cpuReducer.SwitchPowerPlan(PowerApi.BalancedGuid))
+                    SetStatus("Plano alterado para Equilibrado.");
+                TriggerCaptureAsync();
+            });
+            _btnPowerBalanced.Padding = new Thickness(12, 14, 12, 14);
+            Grid.SetColumn(_btnPowerBalanced, 2);
+            pwrGrid.Children.Add(_btnPowerBalanced);
+
+            _btnPowerHigh = Theme.CreateGhostButton("Alto Desempenho\n(Clock maximo / jogos)", delegate
+            {
+                if (_cpuReducer.SwitchPowerPlan(PowerApi.HighPerformanceGuid))
+                    SetStatus("Plano alterado para Alto Desempenho.");
+                TriggerCaptureAsync();
+            });
+            _btnPowerHigh.Padding = new Thickness(12, 14, 12, 14);
+            Grid.SetColumn(_btnPowerHigh, 4);
+            pwrGrid.Children.Add(_btnPowerHigh);
+
+            pwrSp.Children.Add(pwrGrid);
+            Border pwrCard = Theme.CreateCard(pwrSp);
+            pwrCard.Margin = new Thickness(0, 0, 0, 14);
+            root.Children.Add(pwrCard);
+
+            // Tip card pointing to Processes tab for Job Objects
+            StackPanel tipSp = new StackPanel();
+            tipSp.Children.Add(Theme.CreateHeading("Quer limitar um app especifico a no maximo 20% ou 40% de CPU?", 14));
+            TextBlock tipTxt = Theme.CreateSubtext("Va na aba 'Processos', selecione o aplicativo e clique em 'Cap 20%' ou 'Cap 40%'. O SystemReduct cria um Windows Job Object (JobObjectCpuRateControlInformation) que aplica o teto diretamente no agendador do kernel.", 12);
+            tipTxt.Margin = new Thickness(0, 6, 0, 10);
+            tipSp.Children.Add(tipTxt);
+            Button goProcs = Theme.CreateGhostButton("Ir para Processos ->", delegate { NavigateTo("processes"); });
+            goProcs.HorizontalAlignment = HorizontalAlignment.Left;
+            tipSp.Children.Add(goProcs);
+            root.Children.Add(Theme.CreateCard(tipSp));
+
+            scroll.Content = root;
+            return scroll;
+        }
+
+        // =========================================================================
+        // 4. PROCESSOS (CONTROLE GRANULAR: JOB OBJECTS, ECOQOS, I/O, RAM)
+        // =========================================================================
+        private UIElement BuildProcessesView()
+        {
+            DockPanel root = new DockPanel { LastChildFill = true };
+
+            // Top bar
+            StackPanel top = new StackPanel { Margin = new Thickness(0, 0, 0, 12) };
+            top.Children.Add(Theme.CreateHeading("Controle de Processos (CPU Cap, EcoQoS, I/O e RAM)", 20));
+
+            DockPanel filterRow = new DockPanel { Margin = new Thickness(0, 10, 0, 0) };
+            _txtProcCount = Theme.CreateSubtext("0 processos", 12);
+            _txtProcCount.VerticalAlignment = VerticalAlignment.Center;
+            DockPanel.SetDock(_txtProcCount, Dock.Right);
+            filterRow.Children.Add(_txtProcCount);
+
+            _cbHideSystem = Theme.CreateStyledCheckBox("Ocultar processos criticos do Windows", null, true);
+            _cbHideSystem.Margin = new Thickness(14, 0, 14, 0);
+            _cbHideSystem.VerticalAlignment = VerticalAlignment.Center;
+            _cbHideSystem.Checked += delegate { RefreshProcessGrid(); };
+            _cbHideSystem.Unchecked += delegate { RefreshProcessGrid(); };
+            DockPanel.SetDock(_cbHideSystem, Dock.Right);
+            filterRow.Children.Add(_cbHideSystem);
+
+            _txtProcFilter = new TextBox();
+            _txtProcFilter.Background = Theme.BgInput;
+            _txtProcFilter.Foreground = Theme.TextPrimary;
+            _txtProcFilter.CaretBrush = Theme.TextPrimary;
+            _txtProcFilter.BorderBrush = Theme.BorderStrong;
+            _txtProcFilter.BorderThickness = new Thickness(1);
+            _txtProcFilter.Padding = new Thickness(10, 6, 10, 6);
+            _txtProcFilter.FontSize = 13;
+            _txtProcFilter.ToolTip = "Digite o nome ou PID do processo para filtrar...";
+            _txtProcFilter.TextChanged += delegate { RefreshProcessGrid(); };
+            filterRow.Children.Add(_txtProcFilter);
+
+            top.Children.Add(filterRow);
+            DockPanel.SetDock(top, Dock.Top);
+            root.Children.Add(top);
+
+            // Bottom Action Bar
+            WrapPanel actions = new WrapPanel { Margin = new Thickness(0, 12, 0, 0) };
+
+            actions.Children.Add(WrapMargin(Theme.CreateAccentButton("EcoQoS ON/OFF", Theme.AccentCpu, delegate
+            {
+                ProcessItem p = GetSelectedProcess();
+                if (p == null) return;
+                bool target = !p.EcoQoS;
+                if (_cpuReducer.SetEfficiencyMode(p.Pid, p.Name, target))
+                    SetStatus(string.Format("EcoQoS {0} em {1} (#{2}).", target ? "ATIVADO" : "DESATIVADO", p.Name, p.Pid));
+                TriggerCaptureAsync();
+            })));
+
+            actions.Children.Add(WrapMargin(Theme.CreateGhostButton("Cap CPU 20%", delegate { ApplySelectedCpuCap(20); })));
+            actions.Children.Add(WrapMargin(Theme.CreateGhostButton("Cap CPU 40%", delegate { ApplySelectedCpuCap(40); })));
+            actions.Children.Add(WrapMargin(Theme.CreateGhostButton("Cap CPU 60%", delegate { ApplySelectedCpuCap(60); })));
+            actions.Children.Add(WrapMargin(Theme.CreateGhostButton("Remover Cap", delegate { ApplySelectedCpuCap(0); })));
+
+            actions.Children.Add(WrapMargin(Theme.CreateGhostButton("50% Nucleos", delegate
+            {
+                ProcessItem p = GetSelectedProcess();
+                if (p == null) return;
+                if (_cpuReducer.SetAffinityMask(p.Pid, p.Name, true))
+                    SetStatus("Afinidade de " + p.Name + " limitada a metade dos nucleos.");
+            })));
+
+            actions.Children.Add(WrapMargin(Theme.CreateGhostButton("Todos Nucleos", delegate
+            {
+                ProcessItem p = GetSelectedProcess();
+                if (p == null) return;
+                if (_cpuReducer.SetAffinityMask(p.Pid, p.Name, false))
+                    SetStatus("Afinidade de " + p.Name + " restaurada para todos os nucleos.");
+            })));
+
+            actions.Children.Add(WrapMargin(Theme.CreateAccentButton("Reduzir RAM", Theme.AccentRam, delegate
+            {
+                ProcessItem p = GetSelectedProcess();
+                if (p == null) return;
+                if (_memoryReducer.TrimSingleProcess(p.Pid, p.Name))
+                    SetStatus("Working Set reduzido em " + p.Name + " (#" + p.Pid + ").");
+                TriggerCaptureAsync();
+            })));
+
+            actions.Children.Add(WrapMargin(Theme.CreateAccentButton("I/O Disco Baixo", Theme.AccentDisk, delegate
+            {
+                ProcessItem p = GetSelectedProcess();
+                if (p == null) return;
+                int target = p.LowIo ? NtApi.IoPriorityNormal : NtApi.IoPriorityVeryLow;
+                if (_diskNetReducer.SetProcessIoPriority(p.Pid, p.Name, target))
+                    SetStatus(string.Format("Prioridade de I/O de {0} definida para {1}.", p.Name, target == NtApi.IoPriorityVeryLow ? "VeryLow" : "Normal"));
+                TriggerCaptureAsync();
+            })));
+
+            Border actionCard = Theme.CreateCard(actions, new Thickness(10));
+            DockPanel.SetDock(actionCard, Dock.Bottom);
+            root.Children.Add(actionCard);
+
+            // DataGrid
+            _procGrid = new DataGrid();
+            Theme.ApplyDarkDataGridStyle(_procGrid);
+            _procGrid.Columns.Add(new DataGridTextColumn { Header = "PID", Binding = new Binding("Pid"), Width = 72 });
+            _procGrid.Columns.Add(new DataGridTextColumn { Header = "Processo", Binding = new Binding("Name"), Width = new DataGridLength(1, DataGridLengthUnitType.Star) });
+            _procGrid.Columns.Add(new DataGridTextColumn { Header = "CPU %", Binding = new Binding("CpuPercent") { StringFormat = "{0:F1}%" }, Width = 80 });
+            _procGrid.Columns.Add(new DataGridTextColumn { Header = "RAM (MB)", Binding = new Binding("RamMb") { StringFormat = "{0:F1}" }, Width = 96 });
+            _procGrid.Columns.Add(new DataGridTextColumn { Header = "Prioridade", Binding = new Binding("PriorityText"), Width = 120 });
+            _procGrid.Columns.Add(new DataGridTextColumn { Header = "Controles Ativos", Binding = new Binding("StatusBadges"), Width = 190 });
+
+            root.Children.Add(_procGrid);
+            return root;
+        }
+
+        private UIElement WrapMargin(FrameworkElement el)
+        {
+            el.Margin = new Thickness(0, 3, 8, 3);
+            return el;
+        }
+
+        private ProcessItem GetSelectedProcess()
+        {
+            ProcessItem p = _procGrid.SelectedItem as ProcessItem;
+            if (p == null)
+            {
+                SetStatus("Selecione um processo na tabela primeiro.");
+            }
+            return p;
+        }
+
+        private void ApplySelectedCpuCap(int percent)
+        {
+            ProcessItem p = GetSelectedProcess();
+            if (p == null) return;
+            if (percent <= 0)
+            {
+                _cpuReducer.RemoveCpuCap(p.Pid, p.Name);
+                SetStatus("Limite de CPU removido de " + p.Name + ".");
+            }
+            else if (_cpuReducer.SetCpuCap(p.Pid, p.Name, percent))
+            {
+                SetStatus(string.Format("Job Object ativo: {0} (#{1}) limitado a no maximo {2}% de CPU.", p.Name, p.Pid, percent));
+            }
+            TriggerCaptureAsync();
+        }
+
+        // =========================================================================
+        // 5. DISCO, GPU & REDE
+        // =========================================================================
+        private UIElement BuildHardwareView()
+        {
+            ScrollViewer scroll = new ScrollViewer { VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
+            StackPanel root = new StackPanel();
+
+            root.Children.Add(Theme.CreateHeading("Disco, GPU & Rede", 21));
+            TextBlock sub = Theme.CreateSubtext("Monitoramento e ferramentas de otimizacao para os demais componentes do sistema.", 12.5);
+            sub.Margin = new Thickness(0, 2, 0, 16);
+            root.Children.Add(sub);
+
+            // DISCO
+            StackPanel diskSp = new StackPanel();
+            DockPanel diskHead = new DockPanel();
+            Button btnTemp = Theme.CreateAccentButton("Limpar Temporarios (%TEMP%)", Theme.AccentDisk, delegate { RunCleanTemp(); });
+            DockPanel.SetDock(btnTemp, Dock.Right);
+            diskHead.Children.Add(btnTemp);
+            diskHead.Children.Add(Theme.CreateHeading("Disco / Armazenamento", 15.5));
+            diskSp.Children.Add(diskHead);
+
+            _txtDiskDetail = Theme.CreateSubtext("Carregando metricas de disco...", 12.5);
+            _txtDiskDetail.Margin = new Thickness(0, 8, 0, 8);
+            diskSp.Children.Add(_txtDiskDetail);
+
+            _pbDriveC = new ProgressBar { Height = 10, Minimum = 0, Maximum = 100, Foreground = Theme.AccentDisk, Background = Theme.BgInput, BorderThickness = new Thickness(0) };
+            diskSp.Children.Add(_pbDriveC);
+
+            TextBlock diskNote = Theme.CreateSubtext("Dica: na aba 'Processos', voce pode definir I/O de Disco = VeryLow (NtSetInformationProcess) para processos pesados em segundo plano.", 11.5);
+            diskNote.Margin = new Thickness(0, 10, 0, 0);
+            diskSp.Children.Add(diskNote);
+
+            Border diskCard = Theme.CreateCard(diskSp);
+            diskCard.Margin = new Thickness(0, 0, 0, 14);
+            root.Children.Add(diskCard);
+
+            // GPU
+            StackPanel gpuSp = new StackPanel();
+            gpuSp.Children.Add(Theme.CreateHeading("Placa de Video (GPU)", 15.5));
+            _txtGpuDetail = Theme.CreateSubtext("Detectando adaptador grafico...", 12.5);
+            _txtGpuDetail.Margin = new Thickness(0, 8, 0, 10);
+            gpuSp.Children.Add(_txtGpuDetail);
+
+            TextBlock gpuStudy = Theme.CreateSubtext(
+                "Nota de Estudo: O uso em tempo real da GPU vem dos contadores PDH 'GPU Engine' do Windows 10/11 e os dados do adaptador vem de WMI (Win32_VideoController). Para ir alem e controlar Power Limit, Clocks, Temperatura e Ventoinhas da GPU/CPU, o proximo passo de estudo e integrar NVML (NVIDIA), ADLX (AMD) e LibreHardwareMonitor.",
+                11.8);
+            gpuStudy.LineHeight = 18;
+            gpuSp.Children.Add(gpuStudy);
+
+            Border gpuCard = Theme.CreateCard(gpuSp);
+            gpuCard.Margin = new Thickness(0, 0, 0, 14);
+            root.Children.Add(gpuCard);
+
+            // REDE
+            StackPanel netSp = new StackPanel();
+            DockPanel netHead = new DockPanel();
+            Button btnDns = Theme.CreateAccentButton("Limpar Cache DNS", Theme.AccentNet, delegate { RunFlushDns(); });
+            DockPanel.SetDock(btnDns, Dock.Right);
+            netHead.Children.Add(btnDns);
+            netHead.Children.Add(Theme.CreateHeading("Rede & Conectividade", 15.5));
+            netSp.Children.Add(netHead);
+
+            _txtNetDetail = Theme.CreateSubtext("Detectando interface de rede...", 12.5);
+            _txtNetDetail.Margin = new Thickness(0, 8, 0, 0);
+            netSp.Children.Add(_txtNetDetail);
+
+            root.Children.Add(Theme.CreateCard(netSp));
+
+            scroll.Content = root;
+            return scroll;
+        }
+
+        // =========================================================================
+        // 6. LOG DE APIS (MODO ESTUDO)
+        // =========================================================================
+        private UIElement BuildApiLogView()
+        {
+            DockPanel root = new DockPanel { LastChildFill = true };
+
+            DockPanel top = new DockPanel { Margin = new Thickness(0, 0, 0, 12) };
+            Button btnClear = Theme.CreateGhostButton("Limpar Log", delegate
+            {
+                ApiLogger.Clear();
+                _logItems.Clear();
+            });
+            DockPanel.SetDock(btnClear, Dock.Right);
+            top.Children.Add(btnClear);
+
+            StackPanel titles = new StackPanel();
+            titles.Children.Add(Theme.CreateHeading("Log de Chamadas Win32 / NT API (Modo Estudo)", 20));
+            titles.Children.Add(Theme.CreateSubtext("Veja exatamente cada API do Windows que o aplicativo executa e o NTSTATUS / codigo retornado.", 12.5));
+            top.Children.Add(titles);
+
+            DockPanel.SetDock(top, Dock.Top);
+            root.Children.Add(top);
+
+            _logGrid = new DataGrid();
+            Theme.ApplyDarkDataGridStyle(_logGrid);
+            _logGrid.FontFamily = Theme.FontMono;
+            _logGrid.FontSize = 11.8;
+            _logGrid.ItemsSource = _logItems;
+            _logGrid.Columns.Add(new DataGridTextColumn { Header = "Hora", Binding = new Binding("Timestamp"), Width = 92 });
+            _logGrid.Columns.Add(new DataGridTextColumn { Header = "Modulo", Binding = new Binding("Component"), Width = 72 });
+            _logGrid.Columns.Add(new DataGridTextColumn { Header = "Chamada de API", Binding = new Binding("ApiCall"), Width = new DataGridLength(1.2, DataGridLengthUnitType.Star) });
+            _logGrid.Columns.Add(new DataGridTextColumn { Header = "Retorno / NTSTATUS", Binding = new Binding("Result"), Width = new DataGridLength(1, DataGridLengthUnitType.Star) });
+
+            root.Children.Add(_logGrid);
+            return root;
+        }
+
+        // =========================================================================
+        // ACOES DE OTIMIZACAO
+        // =========================================================================
+        private MemoryCleanOptions ReadMemoryOptions()
+        {
+            MemoryCleanOptions opt = new MemoryCleanOptions();
+            opt.WorkingSets = _cbWorkingSets.IsChecked == true;
+            opt.SystemFileCache = _cbFileCache.IsChecked == true;
+            opt.StandbyList = _cbStandby.IsChecked == true;
+            opt.LowPriorityStandbyList = _cbLowStandby.IsChecked == true;
+            opt.ModifiedPageList = _cbModified.IsChecked == true;
+            opt.CombineMemory = _cbCombine.IsChecked == true;
+            opt.RegistryCache = _cbRegistry.IsChecked == true;
+            return opt;
+        }
+
+        private void RunRamClean()
+        {
+            MemoryCleanOptions opt = ReadMemoryOptions();
+            SetStatus("Limpando memoria RAM...");
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                MemoryCleanResult res = _memoryReducer.CleanMemory(opt);
+                Dispatcher.BeginInvoke(new Action(delegate
+                {
+                    _sessionFreedMb += res.FreedMb;
+                    _txtRamSessionFreed.Text = string.Format("Total liberado nesta sessao: {0:F1} MB", _sessionFreedMb);
+                    SetStatus(res.Summary);
+                    TriggerCaptureAsync();
+                }));
+            });
+        }
+
+        private void RunCleanTemp()
+        {
+            SetStatus("Limpando arquivos temporarios...");
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                TempCleanupResult res = _diskNetReducer.CleanTempFiles();
+                Dispatcher.BeginInvoke(new Action(delegate
+                {
+                    SetStatus(string.Format("Disco: {0} arquivo(s) removidos ({1:F1} MB liberados, {2} em uso ignorados).", res.FilesDeleted, res.FreedMb, res.SkippedInUse));
+                    TriggerCaptureAsync();
+                }));
+            });
+        }
+
+        private void RunFlushDns()
+        {
+            bool ok = _diskNetReducer.FlushDnsCache();
+            SetStatus(ok ? "Rede: Cache DNS limpo com sucesso (DnsFlushResolverCache)." : "Rede: Falha ao limpar cache DNS.");
+        }
+
+        private void RunOptimizeAll()
+        {
+            MemoryCleanOptions opt = ReadMemoryOptions();
+            List<ProcessItem> procCopy = new List<ProcessItem>(_latestProcesses);
+            SetStatus("Executando otimizacao completa (RAM + CPU EcoQoS + DNS)...");
+
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                MemoryCleanResult ramRes = _memoryReducer.CleanMemory(opt);
+                int cpuCount = _cpuReducer.OptimizeBackgroundCpu(procCopy);
+                bool dnsOk = _diskNetReducer.FlushDnsCache();
+
+                Dispatcher.BeginInvoke(new Action(delegate
+                {
+                    _sessionFreedMb += ramRes.FreedMb;
+                    _txtRamSessionFreed.Text = string.Format("Total liberado nesta sessao: {0:F1} MB", _sessionFreedMb);
+                    SetStatus(string.Format(
+                        "Otimizacao completa: {0:F1} MB de RAM liberados | {1} app(s) em EcoQoS | DNS {2}.",
+                        ramRes.FreedMb, cpuCount, dnsOk ? "limpo" : "erro"));
+                    TriggerCaptureAsync();
+                }));
+            });
+        }
+
+        // =========================================================================
+        // LOOP DE MONITORAMENTO (1x/segundo em thread de fundo)
+        // =========================================================================
+        private void OnMonitorTick(object sender, EventArgs e)
+        {
+            TriggerCaptureAsync();
+        }
+
+        private void TriggerCaptureAsync()
+        {
+            if (_isCapturing) return;
+            _isCapturing = true;
+            _tickCounter++;
+            bool captureProcs = (_tickCounter % 2 == 1); // Atualiza lista de processos a cada 2s (bem leve)
+
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                try
+                {
+                    SystemSnapshot snap = _monitor.Capture();
+                    List<ProcessItem> procs = null;
+                    if (captureProcs)
+                    {
+                        procs = _processCatalog.Capture(_cpuReducer, _diskNetReducer);
+                        _cpuReducer.TickProBalance(procs);
+                    }
+
+                    Dispatcher.BeginInvoke(new Action(delegate
+                    {
+                        ApplySnapshotToUi(snap, procs);
+                    }));
+                }
+                finally
+                {
+                    _isCapturing = false;
+                }
+            });
+        }
+
+        private void ApplySnapshotToUi(SystemSnapshot snap, List<ProcessItem> procs)
+        {
+            // Overview Gauges & Sparklines
+            _cpuGauge.SetValue(snap.CpuPercent, string.Format("{0:F0}%", snap.CpuPercent));
+            _cpuSpark.UpdateData(snap.CpuHistory);
+            _cpuCardSub.Text = string.Format("{0}\n{1} nucleos logicos • Plano: {2}",
+                Truncate(snap.CpuName, 36), snap.LogicalCores, snap.ActivePowerPlan);
+
+            _ramGauge.SetValue(snap.RamPercent, string.Format("{0:F0}%", snap.RamPercent));
+            _ramSpark.UpdateData(snap.RamHistory);
+            _ramCardSub.Text = string.Format("{0:F1} / {1:F1} GB usados\nLivre: {2:F1} GB • Commit: {3:F1} GB",
+                snap.RamUsedGb, snap.RamTotalGb, snap.RamFreeGb, snap.CommitUsedGb);
+
+            _diskGauge.SetValue(snap.DiskActivePercent, string.Format("{0:F0}%", snap.DiskActivePercent));
+            _diskSpark.UpdateData(snap.DiskHistory);
+            _diskCardSub.Text = string.Format("Leitura: {0:F1} MB/s\nEscrita: {1:F1} MB/s",
+                snap.DiskReadMbPerSec, snap.DiskWriteMbPerSec);
+
+            _gpuGauge.SetValue(snap.GpuPercent, snap.GpuCounterAvailable ? string.Format("{0:F0}%", snap.GpuPercent) : "N/D");
+            _gpuSpark.UpdateData(snap.GpuHistory);
+            _gpuCardSub.Text = string.Format("{0}\nVRAM: {1}",
+                Truncate(snap.GpuName, 26), snap.GpuVramTotalGb > 0.1 ? string.Format("{0:F1} GB", snap.GpuVramTotalGb) : "Compartilhada");
+
+            _netGauge.SetValue(snap.NetTotalPercentScaled, FormatSpeedShort(snap.NetDownloadKbPerSec + snap.NetUploadKbPerSec));
+            _netSpark.UpdateData(snap.NetHistory);
+            _netCardSub.Text = string.Format("Down: {0}\nUp: {1}",
+                FormatSpeed(snap.NetDownloadKbPerSec), FormatSpeed(snap.NetUploadKbPerSec));
+
+            // RAM tab details
+            _txtRamLiveDetail.Text = string.Format("RAM Fisica: {0:F2} GB / {1:F2} GB ({2:F1}%) — Livre: {3:F2} GB",
+                snap.RamUsedGb, snap.RamTotalGb, snap.RamPercent, snap.RamFreeGb);
+
+            // Auto-clean RAM check
+            if (_cbAutoCleanRam.IsChecked == true &&
+                snap.RamPercent >= _sliderAutoRam.Value &&
+                (DateTime.UtcNow - _lastAutoRamClean).TotalSeconds >= 60)
+            {
+                _lastAutoRamClean = DateTime.UtcNow;
+                RunRamClean();
+            }
+
+            // CPU tab details
+            _txtProBalanceStatus.Text = string.Format("Processos atualmente contidos pelo ProBalance: {0}", _cpuReducer.ProBalanceActiveCount);
+            _txtCpuPowerActive.Text = "Plano ativo no Windows: " + snap.ActivePowerPlan;
+            HighlightPowerButton(_btnPowerSaver, snap.ActivePowerPlanGuid == PowerApi.PowerSaverGuid);
+            HighlightPowerButton(_btnPowerBalanced, snap.ActivePowerPlanGuid == PowerApi.BalancedGuid);
+            HighlightPowerButton(_btnPowerHigh, snap.ActivePowerPlanGuid == PowerApi.HighPerformanceGuid);
+
+            // Hardware tab details
+            double driveUsedPct = snap.SystemDriveTotalGb > 0
+                ? ((snap.SystemDriveTotalGb - snap.SystemDriveFreeGb) / snap.SystemDriveTotalGb) * 100.0
+                : 0;
+            _pbDriveC.Value = driveUsedPct;
+            _txtDiskDetail.Text = string.Format(
+                "Unidade {0}: {1:F1} GB livres de {2:F1} GB ({3:F0}% ocupado)  |  Atividade: {4:F0}%  |  Leitura: {5:F1} MB/s  |  Escrita: {6:F1} MB/s",
+                snap.SystemDriveName ?? "C:\\", snap.SystemDriveFreeGb, snap.SystemDriveTotalGb, driveUsedPct,
+                snap.DiskActivePercent, snap.DiskReadMbPerSec, snap.DiskWriteMbPerSec);
+
+            _txtGpuDetail.Text = string.Format(
+                "Adaptador: {0}\nVRAM Detectada: {1}  |  Uso 3D/Engine: {2}",
+                snap.GpuName,
+                snap.GpuVramTotalGb > 0.1 ? string.Format("{0:F2} GB", snap.GpuVramTotalGb) : "Integrada / Nao informada via WMI",
+                snap.GpuCounterAvailable ? string.Format("{0:F1}%", snap.GpuPercent) : "Contador PDH indisponivel");
+
+            _txtNetDetail.Text = string.Format(
+                "Interface Principal: {0}\nDownload: {1}  |  Upload: {2}",
+                snap.ActiveNicName, FormatSpeed(snap.NetDownloadKbPerSec), FormatSpeed(snap.NetUploadKbPerSec));
+
+            // Processes table
+            if (procs != null)
+            {
+                _latestProcesses = procs;
+                RefreshProcessGrid();
+            }
+
+            // Tray icon badge (estilo Mem Reduct: mostra % de RAM no icone!)
+            UpdateTrayIcon(snap.RamPercent, snap.CpuPercent);
+        }
+
+        private void HighlightPowerButton(Button btn, bool active)
+        {
+            btn.BorderBrush = active ? Theme.AccentCpu : Theme.BorderStrong;
+            btn.Background = active ? Theme.BrushFromHex("#152E47") : Theme.BgCardHover;
+        }
+
+        private void RefreshProcessGrid()
+        {
+            int selectedPid = -1;
+            ProcessItem current = _procGrid.SelectedItem as ProcessItem;
+            if (current != null) selectedPid = current.Pid;
+
+            string query = (_txtProcFilter.Text ?? "").Trim();
+            bool hideSys = _cbHideSystem.IsChecked == true;
+
+            List<ProcessItem> filtered = new List<ProcessItem>();
+            foreach (ProcessItem item in _latestProcesses)
+            {
+                if (hideSys && item.IsProtected) continue;
+                if (!string.IsNullOrEmpty(query))
+                {
+                    bool matchName = item.Name.IndexOf(query, StringComparison.OrdinalIgnoreCase) >= 0;
+                    bool matchPid = item.Pid.ToString().IndexOf(query, StringComparison.OrdinalIgnoreCase) >= 0;
+                    if (!matchName && !matchPid) continue;
+                }
+                filtered.Add(item);
+            }
+
+            _procGrid.ItemsSource = filtered;
+            _txtProcCount.Text = filtered.Count + " processo(s)";
+
+            if (selectedPid > 0)
+            {
+                for (int i = 0; i < filtered.Count; i++)
+                {
+                    if (filtered[i].Pid == selectedPid)
+                    {
+                        _procGrid.SelectedIndex = i;
+                        break;
+                    }
+                }
+            }
+        }
+
+        private void HandleApiLogAdded(ApiLogEntry entry)
+        {
+            Dispatcher.BeginInvoke(new Action(delegate
+            {
+                _logItems.Insert(0, entry);
+                while (_logItems.Count > 250)
+                {
+                    _logItems.RemoveAt(_logItems.Count - 1);
+                }
+            }));
+        }
+
+        private void SetStatus(string text)
+        {
+            _statusBanner.Text = string.Format("[{0}] {1}", DateTime.Now.ToString("HH:mm:ss"), text);
+        }
+
+        // =========================================================================
+        // BANDEJA DO SISTEMA (SYSTEM TRAY - ESTILO MEM REDUCT)
+        // =========================================================================
+        private void InitTrayIcon()
+        {
+            _trayIcon = new Forms.NotifyIcon();
+            _trayIcon.Visible = true;
+            _trayIcon.Text = "SystemReduct";
+            _trayIcon.DoubleClick += delegate
+            {
+                Dispatcher.BeginInvoke(new Action(RestoreFromTray));
+            };
+
+            Forms.ContextMenuStrip menu = new Forms.ContextMenuStrip();
+            menu.Items.Add("Abrir SystemReduct", null, delegate { Dispatcher.BeginInvoke(new Action(RestoreFromTray)); });
+            menu.Items.Add("Limpar RAM Agora", null, delegate { Dispatcher.BeginInvoke(new Action(RunRamClean)); });
+            menu.Items.Add("Otimizar Tudo", null, delegate { Dispatcher.BeginInvoke(new Action(RunOptimizeAll)); });
+            menu.Items.Add(new Forms.ToolStripSeparator());
+            menu.Items.Add("Sair", null, delegate
+            {
+                Dispatcher.BeginInvoke(new Action(delegate
+                {
+                    Close();
+                }));
+            });
+            _trayIcon.ContextMenuStrip = menu;
+            UpdateTrayIcon(0, 0);
+        }
+
+        private void RestoreFromTray()
+        {
+            Show();
+            WindowState = WindowState.Normal;
+            Activate();
+        }
+
+        private void ShowTrayBalloon(string title, string text)
+        {
+            if (_trayIcon != null)
+            {
+                _trayIcon.ShowBalloonTip(2500, title, text, Forms.ToolTipIcon.Info);
+            }
+        }
+
+        private void UpdateTrayIcon(double ramPct, double cpuPct)
+        {
+            if (_trayIcon == null) return;
+            _trayIcon.Text = string.Format("SystemReduct — RAM: {0:F0}% | CPU: {1:F0}%", ramPct, cpuPct);
+
+            try
+            {
+                using (Bitmap bmp = new Bitmap(16, 16))
+                using (Graphics g = Graphics.FromImage(bmp))
+                {
+                    System.Drawing.Color bgColor = ramPct >= 85
+                        ? System.Drawing.Color.FromArgb(220, 38, 38)
+                        : ramPct >= 70
+                            ? System.Drawing.Color.FromArgb(217, 119, 6)
+                            : System.Drawing.Color.FromArgb(37, 99, 235);
+
+                    g.Clear(bgColor);
+                    using (Font f = new Font("Segoe UI", 7.2f, System.Drawing.FontStyle.Bold))
+                    using (System.Drawing.Brush textBrush = new SolidBrush(System.Drawing.Color.White))
+                    {
+                        string label = string.Format("{0:F0}", Math.Min(99, ramPct));
+                        SizeF sz = g.MeasureString(label, f);
+                        g.DrawString(label, f, textBrush, (16 - sz.Width) / 2f, (16 - sz.Height) / 2f);
+                    }
+
+                    IntPtr hIcon = bmp.GetHicon();
+                    Icon newIcon = System.Drawing.Icon.FromHandle(hIcon);
+                    _trayIcon.Icon = newIcon;
+
+                    if (_currentTrayIconHandle != null)
+                    {
+                        DestroyIcon(_currentTrayIconHandle.Handle);
+                        _currentTrayIconHandle.Dispose();
+                    }
+                    _currentTrayIconHandle = newIcon;
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        [System.Runtime.InteropServices.DllImport("user32.dll")]
+        private static extern bool DestroyIcon(IntPtr handle);
+
+        private void RestartAsAdministrator()
+        {
+            try
+            {
+                string exePath = Process.GetCurrentProcess().MainModule.FileName;
+                ProcessStartInfo psi = new ProcessStartInfo(exePath);
+                psi.Verb = "runas";
+                psi.UseShellExecute = true;
+                Process.Start(psi);
+                Close();
+            }
+            catch (Exception ex)
+            {
+                SetStatus("Elevacao cancelada: " + ex.Message);
+            }
+        }
+
+        private void OnWindowClosing(object sender, System.ComponentModel.CancelEventArgs e)
+        {
+            _uiTimer.Stop();
+            ApiLogger.OnEntryAdded -= HandleApiLogAdded;
+
+            // Sempre libera Job Objects e prioridades do ProBalance ao sair!
+            _cpuReducer.Dispose();
+            _monitor.Dispose();
+
+            if (_trayIcon != null)
+            {
+                _trayIcon.Visible = false;
+                _trayIcon.Dispose();
+            }
+            if (_currentTrayIconHandle != null)
+            {
+                DestroyIcon(_currentTrayIconHandle.Handle);
+                _currentTrayIconHandle.Dispose();
+            }
+        }
+
+        private static string Truncate(string s, int max)
+        {
+            if (string.IsNullOrEmpty(s)) return "";
+            if (s.Length <= max) return s;
+            return s.Substring(0, max - 3) + "...";
+        }
+
+        private static string FormatSpeed(double kbPerSec)
+        {
+            if (kbPerSec >= 1024.0) return string.Format("{0:F2} MB/s", kbPerSec / 1024.0);
+            return string.Format("{0:F0} KB/s", kbPerSec);
+        }
+
+        private static string FormatSpeedShort(double kbPerSec)
+        {
+            if (kbPerSec >= 1024.0) return string.Format("{0:F1}M", kbPerSec / 1024.0);
+            return string.Format("{0:F0}K", kbPerSec);
+        }
+    }
+}

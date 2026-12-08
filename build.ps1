@@ -1,0 +1,45 @@
+$ErrorActionPreference = "Stop"
+
+$root = Split-Path -Parent $MyInvocation.MyCommand.Path
+$outDir = Join-Path $root "bin"
+$outExe = Join-Path $outDir "SystemReduct.exe"
+$manifest = Join-Path $root "app.manifest"
+$csc = "C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
+$fw = "C:\Windows\Microsoft.NET\Framework64\v4.0.30319"
+
+if (-not (Test-Path $csc)) {
+    throw "Compilador csc.exe nao encontrado em $csc"
+}
+
+if (-not (Test-Path $outDir)) {
+    New-Item -ItemType Directory -Path $outDir | Out-Null
+}
+
+$sources = Get-ChildItem -Path (Join-Path $root "src") -Filter "*.cs" -Recurse | ForEach-Object { $_.FullName }
+
+$args = @(
+    "/nologo",
+    "/target:winexe",
+    "/platform:x64",
+    "/optimize+",
+    "/utf8output",
+    "/win32manifest:$manifest",
+    "/out:$outExe",
+    "/r:$fw\WPF\PresentationFramework.dll",
+    "/r:$fw\WPF\PresentationCore.dll",
+    "/r:$fw\WPF\WindowsBase.dll",
+    "/r:$fw\System.Xaml.dll",
+    "/r:$fw\System.Core.dll",
+    "/r:$fw\System.Management.dll",
+    "/r:$fw\System.Windows.Forms.dll",
+    "/r:$fw\System.Drawing.dll"
+) + $sources
+
+Write-Host "Compilando SystemReduct ($($sources.Count) arquivos C#)..." -ForegroundColor Cyan
+& $csc @args
+
+if ($LASTEXITCODE -ne 0) {
+    throw "Falha na compilacao (codigo $LASTEXITCODE)."
+}
+
+Write-Host "Build concluido com sucesso: $outExe" -ForegroundColor Green

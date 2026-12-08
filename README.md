@@ -1,0 +1,36 @@
+# SystemReduct (C# / WPF Nativo — Estudo de APIs do Windows)
+
+Aplicativo desktop em **C# + WPF** compilado diretamente com o compilador nativo do Windows (`.NET Framework 4.8` / `csc.exe`), **sem precisar instalar SDKs ou pacotes externos**.
+
+Foi projetado com foco **prático e didático**, estendendo a arquitetura do **Mem Reduct** (RAM) para **CPU, Disco, GPU e Rede**.
+
+---
+
+## Como compilar e executar
+
+No PowerShell, dentro da pasta `SystemReduct`:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\build.ps1
+.\bin\SystemReduct.exe
+```
+
+> **Dica**: o app abre normalmente em modo usuário e possui um botão **"Reiniciar como Admin"** na barra lateral para liberar as APIs de kernel (Standby List, System File Cache, Modified Page List e processos elevados).
+
+---
+
+## Mapa de Estudo do Código-Fonte
+
+| Arquivo | O que estudar nele |
+| :--- | :--- |
+| `src/Native/NtApi.cs` | Chamadas nativas não documentadas em `ntdll.dll`: `NtSetSystemInformation` (igual ao Mem Reduct) e `NtSetInformationProcess` (`ProcessIoPriority`). |
+| `src/Native/Kernel32Api.cs` | Elevação de privilégios (`AdjustTokenPrivileges`), **EcoQoS** (`SetProcessInformation` / `ProcessPowerThrottling`), **Job Objects** (`JobObjectCpuRateControlInformation`), `EmptyWorkingSet`, `GetSystemTimes` e `GlobalMemoryStatusEx`. |
+| `src/Native/PowerApi.cs` | Troca de Planos de Energia via `powrprof.dll` (`PowerGetActiveScheme` / `PowerSetActiveScheme`). |
+| `src/Native/NetworkApi.cs` | Limpeza do cache DNS via `dnsapi.dll` (`DnsFlushResolverCache`). |
+| `src/Services/MemoryReducer.cs` | Motor de limpeza de RAM (Working Sets, System File Cache, Standby List, Low-Priority Standby, Modified Page List, Combine Memory, Registry Cache). |
+| `src/Services/CpuReducer.cs` | Motor de "CPU Reduct": **ProBalance** automático, **EcoQoS** (Modo Eficiência), teto rígido de % de CPU via **Job Objects**, afinidade de núcleos e planos de energia. |
+| `src/Services/DiskNetworkReducer.cs` | Prioridade de I/O de disco (`VeryLow`/`Normal`), limpeza segura de `%TEMP%` e Flush DNS. |
+| `src/Services/SystemMonitor.cs` | Monitoramento em segundo plano de CPU, RAM, Disco (PDH), GPU (PDH `GPU Engine` + WMI) e Rede (`NetworkInterface`). |
+| `src/Services/ProcessCatalog.cs` | Cálculo de CPU % por processo via delta de `TotalProcessorTime` e lista de proteção de processos críticos do Windows. |
+| `src/Services/ApiLogger.cs` | Registro ao vivo de todas as chamadas Win32/NT e seus retornos (`NTSTATUS` / Win32) exibido na aba **Log de APIs (Estudo)**. |
+| `src/UI/` | Interface Dark Fluent em WPF puro (`MainWindow.cs`, `GaugeControl.cs`, `SparklineCanvas.cs`, `Theme.cs`) + ícone dinâmico na bandeja do sistema. |
