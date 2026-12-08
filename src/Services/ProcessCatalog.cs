@@ -15,6 +15,7 @@ namespace SystemReduct.Services
         public bool EcoQoS { get; set; }
         public bool LowIo { get; set; }
         public bool ProBalanced { get; set; }
+        public bool HasSavedRule { get; set; }
         public bool IsProtected { get; set; }
 
         public string StatusBadges
@@ -23,6 +24,7 @@ namespace SystemReduct.Services
             {
                 List<string> tags = new List<string>();
                 if (IsProtected) tags.Add("Sistema");
+                if (HasSavedRule) tags.Add("Regra");
                 if (EcoQoS) tags.Add("EcoQoS");
                 if (CpuCapPercent > 0) tags.Add("Cap " + CpuCapPercent + "%");
                 if (LowIo) tags.Add("I/O Baixo");
@@ -61,7 +63,7 @@ namespace SystemReduct.Services
             return ProtectedNames.Contains(name);
         }
 
-        public List<ProcessItem> Capture(CpuReducer cpuReducer, DiskNetworkReducer diskReducer)
+        public List<ProcessItem> Capture(CpuReducer cpuReducer, DiskNetworkReducer diskReducer, RuleEngine ruleEngine)
         {
             DateTime now = DateTime.UtcNow;
             int coreCount = Math.Max(1, Environment.ProcessorCount);
@@ -125,6 +127,7 @@ namespace SystemReduct.Services
                     item.EcoQoS = cpuReducer.IsEcoQoSActive(pid);
                     item.LowIo = diskReducer.IsLowIoActive(pid);
                     item.ProBalanced = cpuReducer.IsProBalanceActive(pid);
+                    item.HasSavedRule = ruleEngine != null && ruleEngine.HasActiveRule(name);
                     item.IsProtected = IsProtectedSystemProcess(name, pid);
 
                     list.Add(item);

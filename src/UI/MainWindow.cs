@@ -22,6 +22,10 @@ namespace SystemReduct.UI
         private readonly CpuReducer _cpuReducer = new CpuReducer();
         private readonly DiskNetworkReducer _diskNetReducer = new DiskNetworkReducer();
         private readonly ProcessCatalog _processCatalog = new ProcessCatalog();
+        private readonly ConfigService _configService = new ConfigService();
+        private readonly RuleEngine _ruleEngine = new RuleEngine();
+        private AppConfig _config;
+        private bool _isLoadingConfig;
 
         private readonly DispatcherTimer _uiTimer = new DispatcherTimer();
         private readonly Dictionary<string, UIElement> _views = new Dictionary<string, UIElement>();
@@ -82,6 +86,17 @@ namespace SystemReduct.UI
         private TextBlock _txtProcCount;
         private List<ProcessItem> _latestProcesses = new List<ProcessItem>();
 
+        // Saved Rules tab widgets
+        private CheckBox _cbAutoApplyRules;
+        private TextBlock _txtRulesStatus;
+        private TextBox _txtRuleProcessName;
+        private ComboBox _cmbRuleCpuCap;
+        private CheckBox _cbRuleEco;
+        private CheckBox _cbRuleLowIo;
+        private CheckBox _cbRuleHalfCores;
+        private CheckBox _cbRuleTrimRam;
+        private DataGrid _rulesGrid;
+
         // Disk/GPU/Net tab widgets
         private TextBlock _txtDiskDetail;
         private ProgressBar _pbDriveC;
@@ -110,10 +125,16 @@ namespace SystemReduct.UI
             Foreground = Theme.TextPrimary;
             FontFamily = Theme.FontUi;
 
+            ApiLogger.OnEntryAdded += HandleApiLogAdded;
+
+            _config = _configService.Load();
+            _ruleEngine.Enabled = _config.AutoApplyRulesEnabled;
+            _ruleEngine.LoadRules(_config.ProcessRules);
+
             BuildLayout();
+            ApplyConfigToUi();
             InitTrayIcon();
 
-            ApiLogger.OnEntryAdded += HandleApiLogAdded;
             _memoryReducer.EnsurePrivileges();
 
             _uiTimer.Interval = TimeSpan.FromMilliseconds(1000);
@@ -222,6 +243,7 @@ namespace SystemReduct.UI
             AddNavButton(navList, "ram", "Memoria RAM");
             AddNavButton(navList, "cpu", "CPU & Energia");
             AddNavButton(navList, "processes", "Processos");
+            AddNavButton(navList, "rules", "Regras Salvas");
             AddNavButton(navList, "hardware", "Disco, GPU & Rede");
             AddNavButton(navList, "apilog", "Log de APIs (Estudo)");
             sideDock.Children.Add(navList);
@@ -260,6 +282,7 @@ namespace SystemReduct.UI
             _views["ram"] = BuildRamView();
             _views["cpu"] = BuildCpuView();
             _views["processes"] = BuildProcessesView();
+            _views["rules"] = BuildRulesView();
             _views["hardware"] = BuildHardwareView();
             _views["apilog"] = BuildApiLogView();
 
@@ -520,6 +543,22 @@ namespace SystemReduct.UI
             optSp.Children.Add(_cbCombine);
             optSp.Children.Add(_cbRegistry);
 
+            RoutedEventHandler onRamOptionChanged = delegate { SaveCurrentConfig(); };
+            _cbWorkingSets.Checked += onRamOptionChanged;
+            _cbWorkingSets.Unchecked += onRamOptionChanged;
+            _cbFileCache.Checked += onRamOptionChanged;
+            _cbFileCache.Unchecked += onRamOptionChanged;
+            _cbStandby.Checked += onRamOptionChanged;
+            _cbStandby.Unchecked += onRamOptionChanged;
+            _cbLowStandby.Checked += onRamOptionChanged;
+            _cbLowStandby.Unchecked += onRamOptionChanged;
+            _cbModified.Checked += onRamOptionChanged;
+            _cbModified.Unchecked += onRamOptionChanged;
+            _cbCombine.Checked += onRamOptionChanged;
+            _cbCombine.Unchecked += onRamOptionChanged;
+            _cbRegistry.Checked += onRamOptionChanged;
+            _cbRegistry.Unchecked += onRamOptionChanged;
+
             Border optCard = Theme.CreateCard(optSp);
             optCard.Margin = new Thickness(0, 0, 0, 14);
             root.Children.Add(optCard);
@@ -528,6 +567,8 @@ namespace SystemReduct.UI
             StackPanel autoSp = new StackPanel();
             autoSp.Children.Add(Theme.CreateHeading("Limpeza Automatica por Limite", 14.5));
             _cbAutoCleanRam = Theme.CreateStyledCheckBox("Ativar limpeza automatica quando o uso de RAM ultrapassar o limite abaixo (cooldown de 60s)", null, false);
+            _cbAutoCleanRam.Checked += onRamOptionChanged;
+            _cbAutoCleanRam.Unchecked += onRamOptionChanged;
             autoSp.Children.Add(_cbAutoCleanRam);
 
             DockPanel sliderRow = new DockPanel { Margin = new Thickness(0, 8, 0, 0) };
@@ -540,6 +581,7 @@ namespace SystemReduct.UI
             _sliderAutoRam.ValueChanged += delegate
             {
                 _txtAutoRamLabel.Text = string.Format("{0:F0}%", _sliderAutoRam.Value);
+                SaveCurrentConfig();
             };
             sliderRow.Children.Add(_sliderAutoRam);
             autoSp.Children.Add(sliderRow);
@@ -587,13 +629,21 @@ namespace SystemReduct.UI
             _cbProBalance.Checked += delegate
             {
                 _cpuReducer.ProBalanceEnabled = true;
-                SetStatus("ProBalance ATIVADO (limite: " + _cpuReducer.ProBalanceThresholdPercent.ToString("F0") + "% CPU).");
+                if (!_isLoadingConfig)
+                {
+                    SaveCurrentConfig();
+                    SetStatus("ProBalance ATIVADO (limite: " + _cpuReducer.ProBalanceThresholdPercent.ToString("F0") + "% CPU).");
+                }
             };
             _cbProBalance.Unchecked += delegate
             {
                 _cpuReducer.ProBalanceEnabled = false;
-                _cpuReducer.RestoreAllProBalance();
-                SetStatus("ProBalance desativado; prioridades restauradas.");
+                if (!_isLoadingConfig)
+                {
+                    _cpuReducer.RestoreAllProBalance();
+                    SaveCurrentConfig();
+                    SetStatus("ProBalance desativado; prioridades restauradas.");
+                }
             };
             pbSp.Children.Add(_cbProBalance);
 
@@ -608,6 +658,7 @@ namespace SystemReduct.UI
             {
                 _cpuReducer.ProBalanceThresholdPercent = _sliderProBalance.Value;
                 _txtProBalanceLabel.Text = string.Format("Limite: {0:F0}%", _sliderProBalance.Value);
+                SaveCurrentConfig();
             };
             pbRow.Children.Add(_sliderProBalance);
             pbSp.Children.Add(pbRow);
@@ -703,8 +754,8 @@ namespace SystemReduct.UI
             _cbHideSystem = Theme.CreateStyledCheckBox("Ocultar processos criticos do Windows", null, true);
             _cbHideSystem.Margin = new Thickness(14, 0, 14, 0);
             _cbHideSystem.VerticalAlignment = VerticalAlignment.Center;
-            _cbHideSystem.Checked += delegate { RefreshProcessGrid(); };
-            _cbHideSystem.Unchecked += delegate { RefreshProcessGrid(); };
+            _cbHideSystem.Checked += delegate { RefreshProcessGrid(); SaveCurrentConfig(); };
+            _cbHideSystem.Unchecked += delegate { RefreshProcessGrid(); SaveCurrentConfig(); };
             DockPanel.SetDock(_cbHideSystem, Dock.Right);
             filterRow.Children.Add(_cbHideSystem);
 
@@ -777,6 +828,11 @@ namespace SystemReduct.UI
                 TriggerCaptureAsync();
             })));
 
+            actions.Children.Add(WrapMargin(Theme.CreateAccentButton("Salvar Regra Permanente", Theme.AccentSuccess, delegate
+            {
+                SaveSelectedProcessAsRule();
+            })));
+
             Border actionCard = Theme.CreateCard(actions, new Thickness(10));
             DockPanel.SetDock(actionCard, Dock.Bottom);
             root.Children.Add(actionCard);
@@ -825,6 +881,387 @@ namespace SystemReduct.UI
                 SetStatus(string.Format("Job Object ativo: {0} (#{1}) limitado a no maximo {2}% de CPU.", p.Name, p.Pid, percent));
             }
             TriggerCaptureAsync();
+        }
+
+        // =========================================================================
+        // 4B. REGRAS SALVAS (PERSISTENCIA EM JSON + APLICACAO AUTOMATICA)
+        // =========================================================================
+        private UIElement BuildRulesView()
+        {
+            DockPanel root = new DockPanel { LastChildFill = true };
+
+            // Header
+            StackPanel top = new StackPanel { Margin = new Thickness(0, 0, 0, 12) };
+            DockPanel headRow = new DockPanel();
+
+            Button btnOpenFolder = Theme.CreateGhostButton("Abrir pasta do JSON", delegate
+            {
+                try
+                {
+                    if (!System.IO.Directory.Exists(_configService.ConfigDirectory))
+                        System.IO.Directory.CreateDirectory(_configService.ConfigDirectory);
+                    Process.Start("explorer.exe", _configService.ConfigDirectory);
+                }
+                catch (Exception ex)
+                {
+                    SetStatus("Nao foi possivel abrir pasta: " + ex.Message);
+                }
+            });
+            DockPanel.SetDock(btnOpenFolder, Dock.Right);
+            headRow.Children.Add(btnOpenFolder);
+
+            StackPanel titles = new StackPanel();
+            titles.Children.Add(Theme.CreateHeading("Regras Permanentes por Processo (JSON)", 20));
+            titles.Children.Add(Theme.CreateSubtext("Salvas em %AppData%\\SystemReduct\\config.json e reaplicadas automaticamente sempre que o processo abrir.", 12.2));
+            headRow.Children.Add(titles);
+            top.Children.Add(headRow);
+
+            // Auto-apply toggle & status
+            DockPanel statusRow = new DockPanel { Margin = new Thickness(0, 10, 0, 10) };
+            _txtRulesStatus = Theme.CreateSubtext("0 regra(s) ativa(s) • 0 instancia(s) controlada(s)", 12);
+            _txtRulesStatus.VerticalAlignment = VerticalAlignment.Center;
+            DockPanel.SetDock(_txtRulesStatus, Dock.Right);
+            statusRow.Children.Add(_txtRulesStatus);
+
+            _cbAutoApplyRules = Theme.CreateStyledCheckBox("Aplicar regras automaticamente em processos ativos e recem-abertos", null, true);
+            _cbAutoApplyRules.Checked += delegate
+            {
+                _ruleEngine.Enabled = true;
+                SaveCurrentConfig();
+                if (!_isLoadingConfig) SetStatus("Motor de regras permanentes ATIVADO.");
+                TriggerCaptureAsync();
+            };
+            _cbAutoApplyRules.Unchecked += delegate
+            {
+                _ruleEngine.Enabled = false;
+                SaveCurrentConfig();
+                if (!_isLoadingConfig) SetStatus("Motor de regras permanentes PAUSADO.");
+                TriggerCaptureAsync();
+            };
+            statusRow.Children.Add(_cbAutoApplyRules);
+            top.Children.Add(statusRow);
+
+            // Quick Add / Edit Rule Form
+            StackPanel formStack = new StackPanel();
+            formStack.Children.Add(Theme.CreateHeading("Adicionar ou Editar Regra", 13.5));
+
+            Grid rowInputs = new Grid { Margin = new Thickness(0, 8, 0, 8) };
+            rowInputs.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.4, GridUnitType.Star) });
+            rowInputs.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(12) });
+            rowInputs.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(180) });
+            rowInputs.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(12) });
+            rowInputs.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            StackPanel nameCol = new StackPanel();
+            nameCol.Children.Add(Theme.CreateSubtext("Nome do processo (ex: chrome, discord, Code)", 11));
+            _txtRuleProcessName = new TextBox();
+            _txtRuleProcessName.Background = Theme.BgInput;
+            _txtRuleProcessName.Foreground = Theme.TextPrimary;
+            _txtRuleProcessName.CaretBrush = Theme.TextPrimary;
+            _txtRuleProcessName.BorderBrush = Theme.BorderStrong;
+            _txtRuleProcessName.BorderThickness = new Thickness(1);
+            _txtRuleProcessName.Padding = new Thickness(10, 6, 10, 6);
+            _txtRuleProcessName.Margin = new Thickness(0, 4, 0, 0);
+            _txtRuleProcessName.FontSize = 13;
+            nameCol.Children.Add(_txtRuleProcessName);
+            Grid.SetColumn(nameCol, 0);
+            rowInputs.Children.Add(nameCol);
+
+            StackPanel capCol = new StackPanel();
+            capCol.Children.Add(Theme.CreateSubtext("Limite de CPU (Job Object)", 11));
+            _cmbRuleCpuCap = new ComboBox();
+            _cmbRuleCpuCap.Margin = new Thickness(0, 4, 0, 0);
+            _cmbRuleCpuCap.Padding = new Thickness(8, 6, 8, 6);
+            _cmbRuleCpuCap.FontSize = 12.5;
+            _cmbRuleCpuCap.Items.Add("Sem limite");
+            _cmbRuleCpuCap.Items.Add("15%");
+            _cmbRuleCpuCap.Items.Add("20%");
+            _cmbRuleCpuCap.Items.Add("30%");
+            _cmbRuleCpuCap.Items.Add("40%");
+            _cmbRuleCpuCap.Items.Add("50%");
+            _cmbRuleCpuCap.Items.Add("60%");
+            _cmbRuleCpuCap.Items.Add("75%");
+            _cmbRuleCpuCap.SelectedIndex = 0;
+            capCol.Children.Add(_cmbRuleCpuCap);
+            Grid.SetColumn(capCol, 2);
+            rowInputs.Children.Add(capCol);
+
+            Button btnSaveRule = Theme.CreateAccentButton("Salvar Regra", Theme.AccentSuccess, delegate
+            {
+                SaveRuleFromForm();
+            });
+            btnSaveRule.VerticalAlignment = VerticalAlignment.Bottom;
+            Grid.SetColumn(btnSaveRule, 4);
+            rowInputs.Children.Add(btnSaveRule);
+
+            formStack.Children.Add(rowInputs);
+
+            WrapPanel optsRow = new WrapPanel();
+            _cbRuleEco = Theme.CreateStyledCheckBox("Modo Eficiencia (EcoQoS)", null, true);
+            _cbRuleEco.Margin = new Thickness(0, 2, 18, 2);
+            _cbRuleLowIo = Theme.CreateStyledCheckBox("I/O de Disco Muito Baixo", null, false);
+            _cbRuleLowIo.Margin = new Thickness(0, 2, 18, 2);
+            _cbRuleHalfCores = Theme.CreateStyledCheckBox("Restringir a 50% dos Nucleos", null, false);
+            _cbRuleHalfCores.Margin = new Thickness(0, 2, 18, 2);
+            _cbRuleTrimRam = Theme.CreateStyledCheckBox("Reduzir RAM ao abrir (Working Set)", null, false);
+            _cbRuleTrimRam.Margin = new Thickness(0, 2, 0, 2);
+            optsRow.Children.Add(_cbRuleEco);
+            optsRow.Children.Add(_cbRuleLowIo);
+            optsRow.Children.Add(_cbRuleHalfCores);
+            optsRow.Children.Add(_cbRuleTrimRam);
+            formStack.Children.Add(optsRow);
+
+            top.Children.Add(Theme.CreateCard(formStack, new Thickness(14)));
+            DockPanel.SetDock(top, Dock.Top);
+            root.Children.Add(top);
+
+            // Bottom action buttons for selected rule
+            WrapPanel ruleActions = new WrapPanel { Margin = new Thickness(0, 12, 0, 0) };
+            ruleActions.Children.Add(WrapMargin(Theme.CreateAccentButton("Aplicar Regras Agora", Theme.AccentCpu, delegate
+            {
+                int count = _ruleEngine.Enforce(_latestProcesses, _cpuReducer, _diskNetReducer, _memoryReducer, true);
+                SetStatus(string.Format("Regras aplicadas em {0} instancia(s) em execucao.", count));
+                RefreshRulesGrid();
+                TriggerCaptureAsync();
+            })));
+
+            ruleActions.Children.Add(WrapMargin(Theme.CreateGhostButton("Ativar / Pausar Selecionada", delegate
+            {
+                ProcessRule sel = _rulesGrid.SelectedItem as ProcessRule;
+                if (sel == null) { SetStatus("Selecione uma regra na tabela."); return; }
+                if (_ruleEngine.ToggleRule(sel.ProcessName, _latestProcesses, _cpuReducer, _diskNetReducer))
+                {
+                    SaveCurrentConfig();
+                    RefreshRulesGrid();
+                    SetStatus("Regra '" + sel.ProcessName + "' alternada e salva no JSON.");
+                    TriggerCaptureAsync();
+                }
+            })));
+
+            ruleActions.Children.Add(WrapMargin(Theme.CreateAccentButton("Excluir Regra (e Reverter)", Theme.AccentDanger, delegate
+            {
+                ProcessRule sel = _rulesGrid.SelectedItem as ProcessRule;
+                if (sel == null) { SetStatus("Selecione uma regra na tabela para excluir."); return; }
+                if (_ruleEngine.DeleteRule(sel.ProcessName, _latestProcesses, _cpuReducer, _diskNetReducer))
+                {
+                    SaveCurrentConfig();
+                    RefreshRulesGrid();
+                    SetStatus("Regra '" + sel.ProcessName + "' excluida e processos revertidos.");
+                    TriggerCaptureAsync();
+                }
+            })));
+
+            Border ruleActCard = Theme.CreateCard(ruleActions, new Thickness(10));
+            DockPanel.SetDock(ruleActCard, Dock.Bottom);
+            root.Children.Add(ruleActCard);
+
+            // Rules DataGrid
+            _rulesGrid = new DataGrid();
+            Theme.ApplyDarkDataGridStyle(_rulesGrid);
+            _rulesGrid.Columns.Add(new DataGridTextColumn { Header = "Processo", Binding = new Binding("ProcessName"), Width = 170 });
+            _rulesGrid.Columns.Add(new DataGridTextColumn { Header = "Estado", Binding = new Binding("EnabledText"), Width = 84 });
+            _rulesGrid.Columns.Add(new DataGridTextColumn { Header = "CPU Cap", Binding = new Binding("CpuCapText"), Width = 86 });
+            _rulesGrid.Columns.Add(new DataGridTextColumn { Header = "Acoes Configuradas", Binding = new Binding("Summary"), Width = new DataGridLength(1, DataGridLengthUnitType.Star) });
+            _rulesGrid.SelectionChanged += delegate
+            {
+                ProcessRule sel = _rulesGrid.SelectedItem as ProcessRule;
+                if (sel != null) LoadRuleIntoForm(sel);
+            };
+
+            root.Children.Add(_rulesGrid);
+            return root;
+        }
+
+        private void LoadRuleIntoForm(ProcessRule rule)
+        {
+            _txtRuleProcessName.Text = rule.ProcessName;
+            _cbRuleEco.IsChecked = rule.EcoQoS;
+            _cbRuleLowIo.IsChecked = rule.LowIoPriority;
+            _cbRuleHalfCores.IsChecked = rule.HalfCoresAffinity;
+            _cbRuleTrimRam.IsChecked = rule.AutoTrimRam;
+            SelectCpuCapCombo(rule.CpuCapPercent);
+        }
+
+        private void SelectCpuCapCombo(int percent)
+        {
+            if (percent <= 0)
+            {
+                _cmbRuleCpuCap.SelectedIndex = 0;
+                return;
+            }
+            string target = percent + "%";
+            for (int i = 0; i < _cmbRuleCpuCap.Items.Count; i++)
+            {
+                if (string.Equals(_cmbRuleCpuCap.Items[i].ToString(), target, StringComparison.OrdinalIgnoreCase))
+                {
+                    _cmbRuleCpuCap.SelectedIndex = i;
+                    return;
+                }
+            }
+            _cmbRuleCpuCap.Items.Add(target);
+            _cmbRuleCpuCap.SelectedIndex = _cmbRuleCpuCap.Items.Count - 1;
+        }
+
+        private int ParseCpuCapCombo()
+        {
+            object sel = _cmbRuleCpuCap.SelectedItem;
+            if (sel == null) return 0;
+            string txt = sel.ToString().Trim();
+            if (!txt.EndsWith("%")) return 0;
+            int val;
+            if (int.TryParse(txt.Substring(0, txt.Length - 1), out val)) return val;
+            return 0;
+        }
+
+        private void SaveRuleFromForm()
+        {
+            ProcessRule rule = new ProcessRule();
+            rule.ProcessName = ConfigService.NormalizeProcessName(_txtRuleProcessName.Text);
+            rule.Enabled = true;
+            rule.EcoQoS = _cbRuleEco.IsChecked == true;
+            rule.LowIoPriority = _cbRuleLowIo.IsChecked == true;
+            rule.HalfCoresAffinity = _cbRuleHalfCores.IsChecked == true;
+            rule.AutoTrimRam = _cbRuleTrimRam.IsChecked == true;
+            rule.CpuCapPercent = ParseCpuCapCombo();
+
+            if (!rule.EcoQoS && !rule.LowIoPriority && !rule.HalfCoresAffinity && !rule.AutoTrimRam && rule.CpuCapPercent <= 0)
+            {
+                SetStatus("Marque pelo menos uma acao (EcoQoS, CPU Cap, I/O Baixo, Nucleos ou Trim RAM).");
+                return;
+            }
+
+            string err;
+            if (!_ruleEngine.UpsertRule(rule, out err))
+            {
+                SetStatus(err);
+                return;
+            }
+
+            SaveCurrentConfig();
+            int applied = _ruleEngine.Enforce(_latestProcesses, _cpuReducer, _diskNetReducer, _memoryReducer, false);
+            RefreshRulesGrid();
+            SetStatus(string.Format("Regra salva para '{0}' ({1}) — aplicada em {2} instancia(s) ativa(s).", rule.ProcessName, rule.Summary, applied));
+            TriggerCaptureAsync();
+        }
+
+        private void SaveSelectedProcessAsRule()
+        {
+            ProcessItem p = GetSelectedProcess();
+            if (p == null) return;
+            if (p.IsProtected)
+            {
+                SetStatus("Nao e permitido criar regra para processo critico do Windows (" + p.Name + ").");
+                return;
+            }
+
+            bool hasActiveControls = p.EcoQoS || p.CpuCapPercent > 0 || p.LowIo;
+            if (!hasActiveControls)
+            {
+                ProcessRule existing = _ruleEngine.GetRule(p.Name);
+                if (existing != null)
+                {
+                    LoadRuleIntoForm(existing);
+                }
+                else
+                {
+                    ProcessRule draft = new ProcessRule();
+                    draft.ProcessName = p.Name;
+                    draft.EcoQoS = true;
+                    LoadRuleIntoForm(draft);
+                }
+                NavigateTo("rules");
+                SetStatus("Configure as opcoes da regra para '" + p.Name + "' e clique em 'Salvar Regra'.");
+                return;
+            }
+
+            ProcessRule rule = new ProcessRule();
+            rule.ProcessName = p.Name;
+            rule.Enabled = true;
+            rule.EcoQoS = p.EcoQoS;
+            rule.CpuCapPercent = p.CpuCapPercent;
+            rule.LowIoPriority = p.LowIo;
+
+            string err;
+            if (_ruleEngine.UpsertRule(rule, out err))
+            {
+                SaveCurrentConfig();
+                RefreshRulesGrid();
+                SetStatus(string.Format("Regra permanente salva para '{0}': {1} (config.json).", rule.ProcessName, rule.Summary));
+                TriggerCaptureAsync();
+            }
+            else
+            {
+                SetStatus(err);
+            }
+        }
+
+        private void RefreshRulesGrid()
+        {
+            if (_rulesGrid == null) return;
+            _rulesGrid.ItemsSource = _ruleEngine.GetRulesSnapshot();
+            if (_txtRulesStatus != null)
+            {
+                _txtRulesStatus.Text = string.Format(
+                    "{0} regra(s) ativa(s) • {1} instancia(s) controlada(s)",
+                    _ruleEngine.ActiveRuleCount,
+                    _ruleEngine.EnforcedPidCount);
+            }
+        }
+
+        private void ApplyConfigToUi()
+        {
+            _isLoadingConfig = true;
+            try
+            {
+                _cbWorkingSets.IsChecked = _config.CleanWorkingSets;
+                _cbFileCache.IsChecked = _config.CleanFileCache;
+                _cbStandby.IsChecked = _config.CleanStandbyList;
+                _cbLowStandby.IsChecked = _config.CleanLowStandbyList;
+                _cbModified.IsChecked = _config.CleanModifiedPageList;
+                _cbCombine.IsChecked = _config.CleanCombineMemory;
+                _cbRegistry.IsChecked = _config.CleanRegistryCache;
+                _cbAutoCleanRam.IsChecked = _config.AutoCleanRamEnabled;
+                _sliderAutoRam.Value = _config.AutoCleanRamThreshold;
+                _txtAutoRamLabel.Text = string.Format("{0:F0}%", _config.AutoCleanRamThreshold);
+
+                _cpuReducer.ProBalanceThresholdPercent = _config.ProBalanceThreshold;
+                _sliderProBalance.Value = _config.ProBalanceThreshold;
+                _txtProBalanceLabel.Text = string.Format("Limite: {0:F0}%", _config.ProBalanceThreshold);
+                _cpuReducer.ProBalanceEnabled = _config.ProBalanceEnabled;
+                _cbProBalance.IsChecked = _config.ProBalanceEnabled;
+
+                _cbHideSystem.IsChecked = _config.HideSystemProcesses;
+                _cbAutoApplyRules.IsChecked = _config.AutoApplyRulesEnabled;
+                RefreshRulesGrid();
+            }
+            finally
+            {
+                _isLoadingConfig = false;
+            }
+        }
+
+        private void SaveCurrentConfig()
+        {
+            if (_isLoadingConfig || _config == null) return;
+
+            _config.CleanWorkingSets = _cbWorkingSets.IsChecked == true;
+            _config.CleanFileCache = _cbFileCache.IsChecked == true;
+            _config.CleanStandbyList = _cbStandby.IsChecked == true;
+            _config.CleanLowStandbyList = _cbLowStandby.IsChecked == true;
+            _config.CleanModifiedPageList = _cbModified.IsChecked == true;
+            _config.CleanCombineMemory = _cbCombine.IsChecked == true;
+            _config.CleanRegistryCache = _cbRegistry.IsChecked == true;
+            _config.AutoCleanRamEnabled = _cbAutoCleanRam.IsChecked == true;
+            _config.AutoCleanRamThreshold = _sliderAutoRam.Value;
+
+            _config.ProBalanceEnabled = _cbProBalance.IsChecked == true;
+            _config.ProBalanceThreshold = _sliderProBalance.Value;
+
+            _config.HideSystemProcesses = _cbHideSystem.IsChecked == true;
+            _config.AutoApplyRulesEnabled = _cbAutoApplyRules.IsChecked == true;
+            _config.ProcessRules = _ruleEngine.GetRulesSnapshot();
+
+            _configService.Save(_config);
         }
 
         // =========================================================================
@@ -1038,7 +1475,8 @@ namespace SystemReduct.UI
                     List<ProcessItem> procs = null;
                     if (captureProcs)
                     {
-                        procs = _processCatalog.Capture(_cpuReducer, _diskNetReducer);
+                        procs = _processCatalog.Capture(_cpuReducer, _diskNetReducer, _ruleEngine);
+                        _ruleEngine.Enforce(procs, _cpuReducer, _diskNetReducer, _memoryReducer, false);
                         _cpuReducer.TickProBalance(procs);
                     }
 
@@ -1127,6 +1565,13 @@ namespace SystemReduct.UI
             {
                 _latestProcesses = procs;
                 RefreshProcessGrid();
+                if (_txtRulesStatus != null)
+                {
+                    _txtRulesStatus.Text = string.Format(
+                        "{0} regra(s) ativa(s) • {1} instancia(s) controlada(s)",
+                        _ruleEngine.ActiveRuleCount,
+                        _ruleEngine.EnforcedPidCount);
+                }
             }
 
             // Tray icon badge (estilo Mem Reduct: mostra % de RAM no icone!)
@@ -1303,6 +1748,7 @@ namespace SystemReduct.UI
         private void OnWindowClosing(object sender, System.ComponentModel.CancelEventArgs e)
         {
             _uiTimer.Stop();
+            SaveCurrentConfig();
             ApiLogger.OnEntryAdded -= HandleApiLogAdded;
 
             // Sempre libera Job Objects e prioridades do ProBalance ao sair!

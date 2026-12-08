@@ -31,6 +31,8 @@ $args = @(
     "/r:$fw\System.Xaml.dll",
     "/r:$fw\System.Core.dll",
     "/r:$fw\System.Management.dll",
+    "/r:$fw\System.Runtime.Serialization.dll",
+    "/r:$fw\System.Xml.dll",
     "/r:$fw\System.Windows.Forms.dll",
     "/r:$fw\System.Drawing.dll"
 ) + $sources
