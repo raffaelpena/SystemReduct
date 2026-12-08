@@ -36,5 +36,7 @@ powershell -ExecutionPolicy Bypass -File .\build.ps1
 | `src/Services/ProcessCatalog.cs` | Cálculo de CPU % por processo via delta de `TotalProcessorTime` e lista de proteção de processos críticos do Windows. |
 | `src/Services/ConfigService.cs` | Persistência atômica em JSON formatado (`%AppData%\SystemReduct\config.json`) de todas as opções e regras por processo via `DataContractJsonSerializer`. |
 | `src/Services/RuleEngine.cs` | Motor automático de regras permanentes por processo (aplica EcoQoS, CPU Cap, I/O Baixo, Afinidade e Trim RAM em processos novos/ativos e reverte ao pausar/excluir). |
+| `src/Services/StartupService.cs` | Inicialização automática com o Windows via **Agendador de Tarefas (`schtasks /RL HIGHEST` — Admin sem UAC)** ou `HKCU\...\Run` com argumento `--minimized`. |
 | `src/Services/ApiLogger.cs` | Registro ao vivo de todas as chamadas Win32/NT e seus retornos (`NTSTATUS` / Win32) exibido na aba **Log de APIs (Estudo)**. |
+| `scripts/generate-icon.ps1` | Gerador vetorial do ícone multi-resolução `assets/SystemReduct.ico` (16/32/48/256px) embutido no `.exe`. |
 | `src/UI/` | Interface Dark Fluent em WPF puro (`MainWindow.cs`, `GaugeControl.cs`, `SparklineCanvas.cs`, `Theme.cs`) + ícone dinâmico na bandeja do sistema. |

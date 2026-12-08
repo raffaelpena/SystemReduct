@@ -135,12 +135,18 @@ namespace SystemReduct.UI
         // System Tray
         private Forms.NotifyIcon _trayIcon;
         private Icon _currentTrayIconHandle;
+        private CheckBox _cbStartWithWindows;
+        private bool _updatingStartupCheckbox;
         private int _tickCounter;
         private bool _isCapturing;
 
-        public MainWindow()
+        public MainWindow() : this(false)
         {
-            Title = "SystemReduct — Otimizador & Estudo de Recursos do Windows";
+        }
+
+        public MainWindow(bool startMinimized)
+        {
+            Title = "SystemReduct v1.0 — Otimizador & Estudo de Recursos do Windows";
             Width = 1140;
             Height = 720;
             MinWidth = 960;
@@ -149,6 +155,8 @@ namespace SystemReduct.UI
             Background = Theme.BgWindow;
             Foreground = Theme.TextPrimary;
             FontFamily = Theme.FontUi;
+
+            LoadEmbeddedWindowIcon();
 
             ApiLogger.OnEntryAdded += HandleApiLogAdded;
 
@@ -159,6 +167,7 @@ namespace SystemReduct.UI
             BuildLayout();
             ApplyConfigToUi();
             InitTrayIcon();
+            RefreshStartupStatusAsync();
 
             _memoryReducer.EnsurePrivileges();
 
@@ -171,6 +180,62 @@ namespace SystemReduct.UI
 
             SourceInitialized += OnWindowSourceInitialized;
             Closing += OnWindowClosing;
+
+            if (startMinimized)
+            {
+                ShowTrayBalloon("SystemReduct", "Iniciado minimizado na bandeja. Atalhos globais e regras ativos.");
+            }
+        }
+
+        public void EnsureHiddenHandleForTray()
+        {
+            if (_hwnd != IntPtr.Zero) return;
+            WindowInteropHelper helper = new WindowInteropHelper(this);
+            _hwnd = helper.EnsureHandle();
+            AttachHotkeyHook();
+        }
+
+        private void LoadEmbeddedWindowIcon()
+        {
+            try
+            {
+                string exePath = Process.GetCurrentProcess().MainModule.FileName;
+                using (Icon appIcon = System.Drawing.Icon.ExtractAssociatedIcon(exePath))
+                {
+                    if (appIcon != null)
+                    {
+                        this.Icon = Imaging.CreateBitmapSourceFromHIcon(
+                            appIcon.Handle,
+                            Int32Rect.Empty,
+                            System.Windows.Media.Imaging.BitmapSizeOptions.FromEmptyOptions());
+                    }
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        private void RefreshStartupStatusAsync()
+        {
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                StartupStatus st = StartupService.GetStatus();
+                Dispatcher.BeginInvoke(new Action(delegate
+                {
+                    if (_cbStartWithWindows == null) return;
+                    _updatingStartupCheckbox = true;
+                    try
+                    {
+                        _cbStartWithWindows.IsChecked = st.IsEnabled;
+                        _cbStartWithWindows.ToolTip = "Status atual: " + st.ModeDescription;
+                    }
+                    finally
+                    {
+                        _updatingStartupCheckbox = false;
+                    }
+                }));
+            });
         }
 
         private void BuildLayout()
@@ -251,6 +316,13 @@ namespace SystemReduct.UI
                 btnElevate.FontSize = 12;
                 bottomBox.Children.Add(btnElevate);
             }
+
+            _cbStartWithWindows = Theme.CreateStyledCheckBox("Iniciar com o Windows", "Inicia minimizado na bandeja (como Admin sem UAC via Agendador de Tarefas quando elevado).", false);
+            _cbStartWithWindows.FontSize = 11.8;
+            _cbStartWithWindows.Margin = new Thickness(2, 0, 2, 8);
+            _cbStartWithWindows.Checked += delegate { ToggleStartupSetting(true); };
+            _cbStartWithWindows.Unchecked += delegate { ToggleStartupSetting(false); };
+            bottomBox.Children.Add(_cbStartWithWindows);
 
             Button btnTray = Theme.CreateGhostButton("Minimizar para Bandeja", delegate
             {
@@ -1677,6 +1749,32 @@ namespace SystemReduct.UI
             }
         }
 
+        private void ToggleStartupSetting(bool enable)
+        {
+            if (_updatingStartupCheckbox) return;
+            SetStatus(enable ? "Configurando inicializacao com o Windows..." : "Removendo inicializacao com o Windows...");
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                string msg;
+                bool ok = StartupService.SetEnabled(enable, out msg);
+                StartupStatus st = StartupService.GetStatus();
+                Dispatcher.BeginInvoke(new Action(delegate
+                {
+                    _updatingStartupCheckbox = true;
+                    try
+                    {
+                        _cbStartWithWindows.IsChecked = st.IsEnabled;
+                        _cbStartWithWindows.ToolTip = "Status atual: " + st.ModeDescription;
+                    }
+                    finally
+                    {
+                        _updatingStartupCheckbox = false;
+                    }
+                    SetStatus(msg);
+                }));
+            });
+        }
+
         // =========================================================================
         // ATALHOS GLOBAIS DE TECLADO (WIN32 RegisterHotKey)
         // =========================================================================
@@ -1684,10 +1782,19 @@ namespace SystemReduct.UI
         {
             WindowInteropHelper helper = new WindowInteropHelper(this);
             _hwnd = helper.Handle;
-            _hwndSource = HwndSource.FromHwnd(_hwnd);
-            if (_hwndSource != null)
+            AttachHotkeyHook();
+        }
+
+        private void AttachHotkeyHook()
+        {
+            if (_hwnd == IntPtr.Zero) return;
+            if (_hwndSource == null)
             {
-                _hwndSource.AddHook(WndProc);
+                _hwndSource = HwndSource.FromHwnd(_hwnd);
+                if (_hwndSource != null)
+                {
+                    _hwndSource.AddHook(WndProc);
+                }
             }
 
             if (_config != null && _config.GlobalHotkeysEnabled)

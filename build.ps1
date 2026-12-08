@@ -4,11 +4,16 @@ $root = Split-Path -Parent $MyInvocation.MyCommand.Path
 $outDir = Join-Path $root "bin"
 $outExe = Join-Path $outDir "SystemReduct.exe"
 $manifest = Join-Path $root "app.manifest"
+$iconPath = Join-Path $root "assets\SystemReduct.ico"
 $csc = "C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
 $fw = "C:\Windows\Microsoft.NET\Framework64\v4.0.30319"
 
 if (-not (Test-Path $csc)) {
     throw "Compilador csc.exe nao encontrado em $csc"
+}
+
+if (-not (Test-Path $iconPath)) {
+    & (Join-Path $root "scripts\generate-icon.ps1")
 }
 
 if (-not (Test-Path $outDir)) {
@@ -24,6 +29,7 @@ $args = @(
     "/optimize+",
     "/utf8output",
     "/win32manifest:$manifest",
+    "/win32icon:$iconPath",
     "/out:$outExe",
     "/r:$fw\WPF\PresentationFramework.dll",
     "/r:$fw\WPF\PresentationCore.dll",
