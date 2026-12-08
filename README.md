@@ -27,7 +27,9 @@ powershell -ExecutionPolicy Bypass -File .\build.ps1
 | `src/Native/Kernel32Api.cs` | Elevação de privilégios (`AdjustTokenPrivileges`), **EcoQoS** (`SetProcessInformation` / `ProcessPowerThrottling`), **Job Objects** (`JobObjectCpuRateControlInformation`), `EmptyWorkingSet`, `GetSystemTimes` e `GlobalMemoryStatusEx`. |
 | `src/Native/PowerApi.cs` | Troca de Planos de Energia via `powrprof.dll` (`PowerGetActiveScheme` / `PowerSetActiveScheme`). |
 | `src/Native/NetworkApi.cs` | Limpeza do cache DNS via `dnsapi.dll` (`DnsFlushResolverCache`). |
+| `src/Native/HotkeyApi.cs` | Atalhos globais de teclado via `user32.dll` (`RegisterHotKey` / `WM_HOTKEY`: `Ctrl+Alt+M`, `Ctrl+Alt+G`, `Ctrl+Alt+E`). |
 | `src/Services/MemoryReducer.cs` | Motor de limpeza de RAM (Working Sets, System File Cache, Standby List, Low-Priority Standby, Modified Page List, Combine Memory, Registry Cache). |
+| `src/Services/ProfileManager.cs` | Perfis de 1 clique (**Padrão**, **Modo Jogo**, **Modo Economia**) que coordenam Plano de Energia, ProBalance, limpeza de RAM e contenção de apps em segundo plano com restauração limpa. |
 | `src/Services/CpuReducer.cs` | Motor de "CPU Reduct": **ProBalance** automático, **EcoQoS** (Modo Eficiência), teto rígido de % de CPU via **Job Objects**, afinidade de núcleos e planos de energia. |
 | `src/Services/DiskNetworkReducer.cs` | Prioridade de I/O de disco (`VeryLow`/`Normal`), limpeza segura de `%TEMP%` e Flush DNS. |
 | `src/Services/SystemMonitor.cs` | Monitoramento em segundo plano de CPU, RAM, Disco (PDH), GPU (PDH `GPU Engine` + WMI) e Rede (`NetworkInterface`). |

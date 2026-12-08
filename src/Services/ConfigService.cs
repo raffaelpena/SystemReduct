@@ -108,9 +108,21 @@ namespace SystemReduct.Services
         // Configuracoes gerais & regras
         [DataMember(Order = 12)] public bool HideSystemProcesses { get; set; }
         [DataMember(Order = 13)] public bool AutoApplyRulesEnabled { get; set; }
-        [DataMember(Order = 14)] public List<ProcessRule> ProcessRules { get; set; }
+        [DataMember(Order = 14)] public bool GlobalHotkeysEnabled { get; set; }
+        [DataMember(Order = 15)] public List<ProcessRule> ProcessRules { get; set; }
 
         public AppConfig()
+        {
+            ApplyDefaults();
+        }
+
+        [OnDeserializing]
+        private void OnDeserializing(StreamingContext context)
+        {
+            ApplyDefaults();
+        }
+
+        private void ApplyDefaults()
         {
             CleanWorkingSets = true;
             CleanFileCache = true;
@@ -127,6 +139,7 @@ namespace SystemReduct.Services
 
             HideSystemProcesses = true;
             AutoApplyRulesEnabled = true;
+            GlobalHotkeysEnabled = true;
             ProcessRules = new List<ProcessRule>();
         }
     }

@@ -7,6 +7,7 @@ using System.Threading;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Data;
+using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Threading;
 using SystemReduct.Native;
@@ -24,8 +25,21 @@ namespace SystemReduct.UI
         private readonly ProcessCatalog _processCatalog = new ProcessCatalog();
         private readonly ConfigService _configService = new ConfigService();
         private readonly RuleEngine _ruleEngine = new RuleEngine();
+        private readonly ProfileManager _profileManager = new ProfileManager();
         private AppConfig _config;
         private bool _isLoadingConfig;
+
+        // Global Hotkeys (Win32 HWND)
+        private IntPtr _hwnd = IntPtr.Zero;
+        private HwndSource _hwndSource;
+        private bool _hotkeysRegistered;
+
+        // Profile bar widgets
+        private Button _btnProfileNormal;
+        private Button _btnProfileGame;
+        private Button _btnProfileEco;
+        private CheckBox _cbGlobalHotkeys;
+        private TextBlock _txtProfileDesc;
 
         private readonly DispatcherTimer _uiTimer = new DispatcherTimer();
         private readonly Dictionary<string, UIElement> _views = new Dictionary<string, UIElement>();
@@ -144,6 +158,7 @@ namespace SystemReduct.UI
             // Primeira coleta imediata
             TriggerCaptureAsync();
 
+            SourceInitialized += OnWindowSourceInitialized;
             Closing += OnWindowClosing;
         }
 
@@ -361,6 +376,61 @@ namespace SystemReduct.UI
             titles.Children.Add(Theme.CreateSubtext("Monitoramento ao vivo de todos os componentes com otimizacao por APIs nativas do Windows.", 12.5));
             header.Children.Add(titles);
             root.Children.Add(header);
+
+            // 1-Click Profiles + Global Hotkeys bar
+            StackPanel profStack = new StackPanel();
+            DockPanel profTop = new DockPanel();
+            _cbGlobalHotkeys = Theme.CreateStyledCheckBox("Atalhos globais (Ctrl+Alt+M / G / E)", "Ctrl+Alt+M: Limpar RAM | Ctrl+Alt+G: Modo Jogo | Ctrl+Alt+E: Modo Economia", true);
+            _cbGlobalHotkeys.FontSize = 11.8;
+            _cbGlobalHotkeys.Margin = new Thickness(0);
+            _cbGlobalHotkeys.VerticalAlignment = VerticalAlignment.Center;
+            _cbGlobalHotkeys.Checked += delegate
+            {
+                if (_hwnd != IntPtr.Zero) RegisterGlobalHotkeys();
+                SaveCurrentConfig();
+            };
+            _cbGlobalHotkeys.Unchecked += delegate
+            {
+                UnregisterGlobalHotkeys();
+                SaveCurrentConfig();
+            };
+            DockPanel.SetDock(_cbGlobalHotkeys, Dock.Right);
+            profTop.Children.Add(_cbGlobalHotkeys);
+
+            profTop.Children.Add(Theme.CreateHeading("Perfis de 1 Clique", 14));
+            profStack.Children.Add(profTop);
+
+            Grid profBtns = new Grid { Margin = new Thickness(0, 10, 0, 6) };
+            profBtns.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            profBtns.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(10) });
+            profBtns.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            profBtns.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(10) });
+            profBtns.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+
+            _btnProfileNormal = Theme.CreateGhostButton("Padrao\n(Equilibrado / Normal)", delegate { SwitchSystemProfile(SystemProfile.Normal, false); });
+            _btnProfileNormal.Padding = new Thickness(10, 9, 10, 9);
+            Grid.SetColumn(_btnProfileNormal, 0);
+            profBtns.Children.Add(_btnProfileNormal);
+
+            _btnProfileGame = Theme.CreateGhostButton("Modo Jogo  [Ctrl+Alt+G]\n(Alto Desempenho + RAM + ProBalance)", delegate { SwitchSystemProfile(SystemProfile.Game, false); });
+            _btnProfileGame.Padding = new Thickness(10, 9, 10, 9);
+            Grid.SetColumn(_btnProfileGame, 2);
+            profBtns.Children.Add(_btnProfileGame);
+
+            _btnProfileEco = Theme.CreateGhostButton("Modo Economia  [Ctrl+Alt+E]\n(Menor clock, calor e ventoinha)", delegate { SwitchSystemProfile(SystemProfile.Eco, false); });
+            _btnProfileEco.Padding = new Thickness(10, 9, 10, 9);
+            Grid.SetColumn(_btnProfileEco, 4);
+            profBtns.Children.Add(_btnProfileEco);
+
+            profStack.Children.Add(profBtns);
+
+            _txtProfileDesc = Theme.CreateSubtext("Perfil ativo: Padrao. Use Ctrl+Alt+M a qualquer momento para limpar RAM mesmo na bandeja.", 11.5);
+            profStack.Children.Add(_txtProfileDesc);
+
+            Border profCard = Theme.CreateCard(profStack, new Thickness(14));
+            profCard.Margin = new Thickness(0, 0, 0, 14);
+            root.Children.Add(profCard);
+            UpdateProfileButtonsUi();
 
             // Row 1: CPU & RAM cards (larger)
             Grid row1 = new Grid();
@@ -1232,6 +1302,7 @@ namespace SystemReduct.UI
 
                 _cbHideSystem.IsChecked = _config.HideSystemProcesses;
                 _cbAutoApplyRules.IsChecked = _config.AutoApplyRulesEnabled;
+                if (_cbGlobalHotkeys != null) _cbGlobalHotkeys.IsChecked = _config.GlobalHotkeysEnabled;
                 RefreshRulesGrid();
             }
             finally
@@ -1259,6 +1330,7 @@ namespace SystemReduct.UI
 
             _config.HideSystemProcesses = _cbHideSystem.IsChecked == true;
             _config.AutoApplyRulesEnabled = _cbAutoApplyRules.IsChecked == true;
+            if (_cbGlobalHotkeys != null) _config.GlobalHotkeysEnabled = _cbGlobalHotkeys.IsChecked == true;
             _config.ProcessRules = _ruleEngine.GetRulesSnapshot();
 
             _configService.Save(_config);
@@ -1393,6 +1465,11 @@ namespace SystemReduct.UI
 
         private void RunRamClean()
         {
+            RunRamClean(false);
+        }
+
+        private void RunRamClean(bool showTrayToast)
+        {
             MemoryCleanOptions opt = ReadMemoryOptions();
             SetStatus("Limpando memoria RAM...");
             ThreadPool.QueueUserWorkItem(delegate
@@ -1403,9 +1480,156 @@ namespace SystemReduct.UI
                     _sessionFreedMb += res.FreedMb;
                     _txtRamSessionFreed.Text = string.Format("Total liberado nesta sessao: {0:F1} MB", _sessionFreedMb);
                     SetStatus(res.Summary);
+                    if (showTrayToast || !IsVisible)
+                    {
+                        ShowTrayBalloon("SystemReduct — RAM Limpa", string.Format("{0:F1} MB liberados!", res.FreedMb));
+                    }
                     TriggerCaptureAsync();
                 }));
             });
+        }
+
+        private void SwitchSystemProfile(SystemProfile target, bool fromHotkey)
+        {
+            MemoryCleanOptions opt = ReadMemoryOptions();
+            List<ProcessItem> procCopy = new List<ProcessItem>(_latestProcesses);
+            SetStatus("Aplicando perfil " + ProfileManager.GetProfileLabel(target) + "...");
+
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                ProfileSwitchResult res = _profileManager.ApplyProfile(
+                    target, procCopy, _cpuReducer, _memoryReducer, _diskNetReducer, opt);
+
+                Dispatcher.BeginInvoke(new Action(delegate
+                {
+                    if (res.RamFreedMb > 0)
+                    {
+                        _sessionFreedMb += res.RamFreedMb;
+                        _txtRamSessionFreed.Text = string.Format("Total liberado nesta sessao: {0:F1} MB", _sessionFreedMb);
+                    }
+
+                    // Sincroniza UI do ProBalance sem disparar re-salvamento indevido
+                    _isLoadingConfig = true;
+                    try
+                    {
+                        _cbProBalance.IsChecked = _cpuReducer.ProBalanceEnabled;
+                        _sliderProBalance.Value = _cpuReducer.ProBalanceThresholdPercent;
+                        _txtProBalanceLabel.Text = string.Format("Limite: {0:F0}%", _cpuReducer.ProBalanceThresholdPercent);
+                    }
+                    finally
+                    {
+                        _isLoadingConfig = false;
+                    }
+
+                    UpdateProfileButtonsUi();
+                    SetStatus(res.Summary);
+                    if (fromHotkey || !IsVisible)
+                    {
+                        ShowTrayBalloon("SystemReduct — " + ProfileManager.GetProfileLabel(res.ActiveProfile), res.Summary);
+                    }
+                    TriggerCaptureAsync();
+                }));
+            });
+        }
+
+        private void UpdateProfileButtonsUi()
+        {
+            if (_btnProfileNormal == null) return;
+            SystemProfile active = _profileManager.ActiveProfile;
+
+            _btnProfileNormal.BorderBrush = active == SystemProfile.Normal ? Theme.AccentPrimary : Theme.BorderStrong;
+            _btnProfileNormal.Background = active == SystemProfile.Normal ? Theme.BrushFromHex("#182B49") : Theme.BgCardHover;
+
+            _btnProfileGame.BorderBrush = active == SystemProfile.Game ? Theme.AccentGpu : Theme.BorderStrong;
+            _btnProfileGame.Background = active == SystemProfile.Game ? Theme.BrushFromHex("#113529") : Theme.BgCardHover;
+
+            _btnProfileEco.BorderBrush = active == SystemProfile.Eco ? Theme.AccentDisk : Theme.BorderStrong;
+            _btnProfileEco.Background = active == SystemProfile.Eco ? Theme.BrushFromHex("#3A2811") : Theme.BgCardHover;
+
+            if (_txtProfileDesc != null)
+            {
+                if (active == SystemProfile.Game)
+                    _txtProfileDesc.Text = "Perfil ativo: MODO JOGO (Alto Desempenho + ProBalance + apps em 2o plano contidos).";
+                else if (active == SystemProfile.Eco)
+                    _txtProfileDesc.Text = "Perfil ativo: MODO ECONOMIA (Economia de Energia + EcoQoS em segundo plano).";
+                else
+                    _txtProfileDesc.Text = "Perfil ativo: Padrao. Use Ctrl+Alt+M a qualquer momento para limpar RAM mesmo na bandeja.";
+            }
+        }
+
+        // =========================================================================
+        // ATALHOS GLOBAIS DE TECLADO (WIN32 RegisterHotKey)
+        // =========================================================================
+        private void OnWindowSourceInitialized(object sender, EventArgs e)
+        {
+            WindowInteropHelper helper = new WindowInteropHelper(this);
+            _hwnd = helper.Handle;
+            _hwndSource = HwndSource.FromHwnd(_hwnd);
+            if (_hwndSource != null)
+            {
+                _hwndSource.AddHook(WndProc);
+            }
+
+            if (_config != null && _config.GlobalHotkeysEnabled)
+            {
+                RegisterGlobalHotkeys();
+            }
+        }
+
+        private void RegisterGlobalHotkeys()
+        {
+            if (_hwnd == IntPtr.Zero || _hotkeysRegistered) return;
+            uint mods = HotkeyApi.MOD_CONTROL | HotkeyApi.MOD_ALT | HotkeyApi.MOD_NOREPEAT;
+
+            bool okM = HotkeyApi.RegisterHotKey(_hwnd, HotkeyApi.ID_CLEAN_RAM, mods, HotkeyApi.VK_M);
+            bool okG = HotkeyApi.RegisterHotKey(_hwnd, HotkeyApi.ID_TOGGLE_GAME_MODE, mods, HotkeyApi.VK_G);
+            bool okE = HotkeyApi.RegisterHotKey(_hwnd, HotkeyApi.ID_TOGGLE_ECO_MODE, mods, HotkeyApi.VK_E);
+            _hotkeysRegistered = okM || okG || okE;
+
+            ApiLogger.Log(
+                "HOTKEY",
+                "RegisterHotKey(Ctrl+Alt+M / G / E)",
+                string.Format("M={0}, G={1}, E={2}", okM ? "OK" : "Em uso", okG ? "OK" : "Em uso", okE ? "OK" : "Em uso"),
+                _hotkeysRegistered);
+        }
+
+        private void UnregisterGlobalHotkeys()
+        {
+            if (_hwnd == IntPtr.Zero || !_hotkeysRegistered) return;
+            HotkeyApi.UnregisterHotKey(_hwnd, HotkeyApi.ID_CLEAN_RAM);
+            HotkeyApi.UnregisterHotKey(_hwnd, HotkeyApi.ID_TOGGLE_GAME_MODE);
+            HotkeyApi.UnregisterHotKey(_hwnd, HotkeyApi.ID_TOGGLE_ECO_MODE);
+            _hotkeysRegistered = false;
+            ApiLogger.Log("HOTKEY", "UnregisterHotKey(M / G / E)", "Atalhos globais desativados", true);
+        }
+
+        private IntPtr WndProc(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
+        {
+            if (msg == HotkeyApi.WM_HOTKEY)
+            {
+                int id = wParam.ToInt32();
+                if (id == HotkeyApi.ID_CLEAN_RAM)
+                {
+                    ApiLogger.Log("HOTKEY", "WM_HOTKEY (Ctrl+Alt+M)", "Acionando limpeza rapida de RAM", true);
+                    RunRamClean(true);
+                    handled = true;
+                }
+                else if (id == HotkeyApi.ID_TOGGLE_GAME_MODE)
+                {
+                    SystemProfile next = _profileManager.ActiveProfile == SystemProfile.Game ? SystemProfile.Normal : SystemProfile.Game;
+                    ApiLogger.Log("HOTKEY", "WM_HOTKEY (Ctrl+Alt+G)", "Alternando para " + ProfileManager.GetProfileLabel(next), true);
+                    SwitchSystemProfile(next, true);
+                    handled = true;
+                }
+                else if (id == HotkeyApi.ID_TOGGLE_ECO_MODE)
+                {
+                    SystemProfile next = _profileManager.ActiveProfile == SystemProfile.Eco ? SystemProfile.Normal : SystemProfile.Eco;
+                    ApiLogger.Log("HOTKEY", "WM_HOTKEY (Ctrl+Alt+E)", "Alternando para " + ProfileManager.GetProfileLabel(next), true);
+                    SwitchSystemProfile(next, true);
+                    handled = true;
+                }
+            }
+            return IntPtr.Zero;
         }
 
         private void RunCleanTemp()
@@ -1654,8 +1878,12 @@ namespace SystemReduct.UI
 
             Forms.ContextMenuStrip menu = new Forms.ContextMenuStrip();
             menu.Items.Add("Abrir SystemReduct", null, delegate { Dispatcher.BeginInvoke(new Action(RestoreFromTray)); });
-            menu.Items.Add("Limpar RAM Agora", null, delegate { Dispatcher.BeginInvoke(new Action(RunRamClean)); });
+            menu.Items.Add("Limpar RAM Agora (Ctrl+Alt+M)", null, delegate { Dispatcher.BeginInvoke(new Action(delegate { RunRamClean(true); })); });
             menu.Items.Add("Otimizar Tudo", null, delegate { Dispatcher.BeginInvoke(new Action(RunOptimizeAll)); });
+            menu.Items.Add(new Forms.ToolStripSeparator());
+            menu.Items.Add("Perfil: Modo Jogo (Ctrl+Alt+G)", null, delegate { Dispatcher.BeginInvoke(new Action(delegate { SwitchSystemProfile(SystemProfile.Game, true); })); });
+            menu.Items.Add("Perfil: Modo Economia (Ctrl+Alt+E)", null, delegate { Dispatcher.BeginInvoke(new Action(delegate { SwitchSystemProfile(SystemProfile.Eco, true); })); });
+            menu.Items.Add("Perfil: Padrao", null, delegate { Dispatcher.BeginInvoke(new Action(delegate { SwitchSystemProfile(SystemProfile.Normal, true); })); });
             menu.Items.Add(new Forms.ToolStripSeparator());
             menu.Items.Add("Sair", null, delegate
             {
@@ -1748,6 +1976,14 @@ namespace SystemReduct.UI
         private void OnWindowClosing(object sender, System.ComponentModel.CancelEventArgs e)
         {
             _uiTimer.Stop();
+            UnregisterGlobalHotkeys();
+            if (_hwndSource != null)
+            {
+                _hwndSource.RemoveHook(WndProc);
+            }
+
+            // Reverte perfil temporario (Modo Jogo/Economia) antes de salvar config padrao
+            _profileManager.RevertOnExit(_cpuReducer, _diskNetReducer);
             SaveCurrentConfig();
             ApiLogger.OnEntryAdded -= HandleApiLogAdded;
 
