@@ -1866,7 +1866,7 @@ namespace SystemReduct.Tests
                         int medPid1;
                         string launchErr1;
                         int medExit1;
-                        using (Process medProc1 = StartMediumIntegrityPowerShell(psExe, dir1, medScript1, out medPid1, out launchErr1))
+                        using (NativeChildProcess medProc1 = StartMediumIntegrityPowerShell(psExe, dir1, medScript1, out medPid1, out launchErr1))
                         {
                             if (medProc1 == null)
                             {
@@ -1888,7 +1888,7 @@ namespace SystemReduct.Tests
                             File.WriteAllText(releaseFlag, "RELEASED");
 
                             Assert.True(medProc1.WaitForExit(20000), "Processo Medium (Cenario A) deveria encerrar.");
-                            medExit1 = medProc1.ExitCode;
+                            medExit1 = medProc1.GetExitCode();
                         }
 
                         if (medExit1 != 0)
@@ -1955,7 +1955,7 @@ namespace SystemReduct.Tests
                 int medPid2;
                 string launchErr2;
                 int medExit2;
-                using (Process medProc2 = StartMediumIntegrityPowerShell(psExe, dir2, medScript2, out medPid2, out launchErr2))
+                using (NativeChildProcess medProc2 = StartMediumIntegrityPowerShell(psExe, dir2, medScript2, out medPid2, out launchErr2))
                 {
                     Assert.NotNull(medProc2, "Spawn de processo Medium (Cenario B) falhou: " + launchErr2);
 
@@ -1974,7 +1974,7 @@ namespace SystemReduct.Tests
 
                     File.WriteAllText(highProbedFlag2, "PROBED");
                     Assert.True(medProc2.WaitForExit(20000), "Processo Medium (Cenario B) deveria encerrar.");
-                    medExit2 = medProc2.ExitCode;
+                    medExit2 = medProc2.GetExitCode();
                 }
 
                 if (medExit2 != 0)
@@ -2043,11 +2043,11 @@ namespace SystemReduct.Tests
                     int medPid3;
                     string launchErr3;
                     int medExit3;
-                    using (Process medProc3 = StartMediumIntegrityPowerShell(psExe, dir3, medScript3, out medPid3, out launchErr3))
+                    using (NativeChildProcess medProc3 = StartMediumIntegrityPowerShell(psExe, dir3, medScript3, out medPid3, out launchErr3))
                     {
                         Assert.NotNull(medProc3, "Spawn de processo Medium (Cenario C) falhou: " + launchErr3);
                         Assert.True(medProc3.WaitForExit(20000), "Processo Medium (Cenario C) deveria encerrar abruptamente.");
-                        medExit3 = medProc3.ExitCode;
+                        medExit3 = medProc3.GetExitCode();
                     }
 
                     if (medExit3 != 0)
@@ -2111,7 +2111,7 @@ namespace SystemReduct.Tests
                 "if ($rid -ne 0x2000 -or $rid -ge 0x3000) { throw ('Filho nao executou exatamente em Medium Integrity (0x2000): 0x' + $rid.ToString('X')) }\r\n";
         }
 
-        private static bool WaitForFileOrExit(string path, Process proc, int timeoutMs)
+        private static bool WaitForFileOrExit(string path, NativeChildProcess proc, int timeoutMs)
         {
             int waited = 0;
             while (waited < timeoutMs)
@@ -2302,7 +2302,136 @@ namespace SystemReduct.Tests
         [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         private static extern uint GetLengthSid(IntPtr pSid);
 
-        private static Process StartMediumIntegrityPowerShell(string psExe, string workDir, string script, out int pid, out string error)
+        [DllImport("kernel32.dll", SetLastError = true)]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+        private static extern uint WaitForSingleObject(IntPtr hHandle, uint dwMilliseconds);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+        private static extern bool GetExitCodeProcess(IntPtr hProcess, out uint lpExitCode);
+
+        private sealed class NativeChildProcess : IDisposable
+        {
+            private const uint WAIT_OBJECT_0 = 0x00000000;
+            private const uint WAIT_TIMEOUT = 0x00000102;
+            private const uint WAIT_FAILED = 0xFFFFFFFF;
+            private const uint INFINITE = 0xFFFFFFFF;
+            private const uint STILL_ACTIVE = 259;
+
+            private IntPtr _hProcess;
+            private readonly int _pid;
+            private bool _disposed;
+
+            public NativeChildProcess(IntPtr ownedProcessHandle, int pid)
+            {
+                if (ownedProcessHandle == IntPtr.Zero || ownedProcessHandle == Kernel32Api.INVALID_HANDLE_VALUE)
+                {
+                    throw new ArgumentException("Handle de processo nativo invalido.", "ownedProcessHandle");
+                }
+                _hProcess = ownedProcessHandle;
+                _pid = pid;
+            }
+
+            public int Pid
+            {
+                get { return _pid; }
+            }
+
+            public bool HasExited
+            {
+                get
+                {
+                    if (_disposed || _hProcess == IntPtr.Zero) return true;
+                    uint rc = WaitForSingleObject(_hProcess, 0);
+                    if (rc == WAIT_OBJECT_0) return true;
+                    if (rc == WAIT_TIMEOUT) return false;
+                    int win32Err = Marshal.GetLastWin32Error();
+                    throw new InvalidOperationException(string.Format(
+                        "WaitForSingleObject(0) falhou para PID={0} (rc=0x{1:X8}, Win32={2} / 0x{3:X8}).",
+                        _pid,
+                        rc,
+                        win32Err,
+                        unchecked((uint)win32Err)));
+                }
+            }
+
+            public bool WaitForExit(int timeoutMs)
+            {
+                ThrowIfDisposed();
+                uint waitMs = timeoutMs < 0 ? INFINITE : (uint)timeoutMs;
+                uint rc = WaitForSingleObject(_hProcess, waitMs);
+                int win32Err = (rc == WAIT_FAILED) ? Marshal.GetLastWin32Error() : 0;
+
+                if (rc == WAIT_OBJECT_0) return true;
+                if (rc == WAIT_TIMEOUT) return false;
+
+                throw new InvalidOperationException(string.Format(
+                    "WaitForSingleObject({0}) falhou para PID={1} (rc=0x{2:X8}, Win32={3} / 0x{4:X8}).",
+                    timeoutMs,
+                    _pid,
+                    rc,
+                    win32Err,
+                    unchecked((uint)win32Err)));
+            }
+
+            public int GetExitCode()
+            {
+                ThrowIfDisposed();
+                uint rawCode;
+                bool ok = GetExitCodeProcess(_hProcess, out rawCode);
+                int win32Err = ok ? 0 : Marshal.GetLastWin32Error();
+                if (!ok)
+                {
+                    throw new InvalidOperationException(string.Format(
+                        "GetExitCodeProcess falhou para PID={0} (Win32={1} / 0x{2:X8}).",
+                        _pid,
+                        win32Err,
+                        unchecked((uint)win32Err)));
+                }
+
+                if (rawCode == STILL_ACTIVE && !HasExited)
+                {
+                    throw new InvalidOperationException(string.Format(
+                        "Processo filho PID={0} ainda esta em execucao (STILL_ACTIVE).",
+                        _pid));
+                }
+
+                return unchecked((int)rawCode);
+            }
+
+            private void ThrowIfDisposed()
+            {
+                if (_disposed || _hProcess == IntPtr.Zero)
+                {
+                    throw new ObjectDisposedException("NativeChildProcess");
+                }
+            }
+
+            public void Dispose()
+            {
+                DisposeCore();
+                GC.SuppressFinalize(this);
+            }
+
+            ~NativeChildProcess()
+            {
+                DisposeCore();
+            }
+
+            private void DisposeCore()
+            {
+                if (_disposed) return;
+                _disposed = true;
+                IntPtr h = _hProcess;
+                _hProcess = IntPtr.Zero;
+                if (h != IntPtr.Zero && h != Kernel32Api.INVALID_HANDLE_VALUE)
+                {
+                    Kernel32Api.CloseHandle(h);
+                }
+            }
+        }
+
+        private static NativeChildProcess StartMediumIntegrityPowerShell(string psExe, string workDir, string script, out int pid, out string error)
         {
             pid = 0;
             error = null;
@@ -2429,19 +2558,32 @@ namespace SystemReduct.Tests
                 }
 
                 pid = pi.dwProcessId;
-                Process managedProc = null;
-                try
+                IntPtr hChildProcess = pi.hProcess;
+                IntPtr hChildThread = pi.hThread;
+                pi.hProcess = IntPtr.Zero;
+                pi.hThread = IntPtr.Zero;
+
+                if (hChildThread != IntPtr.Zero && hChildThread != Kernel32Api.INVALID_HANDLE_VALUE)
                 {
-                    // Obtem o Process gerenciado ANTES de fechar pi.hProcess para evitar race de encerramento/reuso de PID
-                    managedProc = Process.GetProcessById(pid);
-                }
-                finally
-                {
-                    if (pi.hThread != IntPtr.Zero) Kernel32Api.CloseHandle(pi.hThread);
-                    if (pi.hProcess != IntPtr.Zero) Kernel32Api.CloseHandle(pi.hProcess);
+                    Kernel32Api.CloseHandle(hChildThread);
                 }
 
-                return managedProc;
+                if (hChildProcess == IntPtr.Zero || hChildProcess == Kernel32Api.INVALID_HANDLE_VALUE)
+                {
+                    error = "CreateProcessWithTokenW retornou sucesso mas sem handle de processo valido.";
+                    return null;
+                }
+
+                try
+                {
+                    // Transfere ownership exclusivo de hChildProcess para NativeChildProcess (evita Process.GetProcessById().ExitCode)
+                    return new NativeChildProcess(hChildProcess, pid);
+                }
+                catch
+                {
+                    Kernel32Api.CloseHandle(hChildProcess);
+                    throw;
+                }
             }
             catch (Exception ex)
             {
