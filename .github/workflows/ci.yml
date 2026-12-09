@@ -1,0 +1,41 @@
+name: CI — Build and Unit Tests (.NET Framework 4.8)
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    name: Build x64 (Debug & Release) + Unit Tests
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify native .NET Framework 4.8 compiler
+        shell: powershell
+        run: |
+          $csc = "C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
+          if (-not (Test-Path $csc)) { throw "csc.exe nao encontrado em $csc" }
+          & $csc /help | Select-Object -First 3
+
+      - name: Build Debug (x64, warnings as errors)
+        shell: powershell
+        run: powershell -ExecutionPolicy Bypass -File .\build.ps1 -Configuration Debug
+
+      - name: Build Release (x64, warnings as errors)
+        shell: powershell
+        run: powershell -ExecutionPolicy Bypass -File .\build.ps1 -Configuration Release
+
+      - name: Run isolated unit & characterization tests
+        shell: powershell
+        run: powershell -ExecutionPolicy Bypass -File .\tests\run-tests.ps1 -SkipBuild

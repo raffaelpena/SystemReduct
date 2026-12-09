@@ -1,4 +1,5 @@
 bin/
+tests/bin/
 obj/
 *.user
 *.suo
