@@ -2198,23 +2198,73 @@ namespace SystemReduct.Services
         }
 
         /// <summary>
-        /// Inspeciona as permissoes efetivas (DACL e Mandatory Integrity Label) aplicadas pelo kernel
-        /// ao Mutex nomeado de sincronizacao (utilizado para diagnostico e testes de AUD3.2-CONC-02).
+        /// Inspeciona as permissoes efetivas (DACL binaria e Mandatory Integrity Label) aplicadas pelo kernel
+        /// ao Mutex nomeado de sincronizacao (utilizado para diagnostico e testes de AUD3.2-CONC-02 / Etapa 3.7).
         /// </summary>
         public static bool TryInspectCrossProcessMutexSecurity(string mutexName, out string kernelSddl, out string error)
         {
+            bool grantsUser;
+            bool hasUnauthorized;
+            bool labelBlocks;
+            return TryInspectCrossProcessMutexSecurity(
+                mutexName,
+                out kernelSddl,
+                out grantsUser,
+                out hasUnauthorized,
+                out labelBlocks,
+                out error);
+        }
+
+        public static bool TryInspectCrossProcessMutexSecurity(
+            string mutexName,
+            out string kernelSddl,
+            out bool grantsExpectedUser,
+            out bool hasUnauthorizedAccess,
+            out bool labelBlocksMedium,
+            out string error)
+        {
             kernelSddl = null;
+            grantsExpectedUser = false;
+            hasUnauthorizedAccess = false;
+            labelBlocksMedium = true;
             error = null;
+
+            SecurityIdentifier currentUserSid = null;
+            using (WindowsIdentity current = WindowsIdentity.GetCurrent())
+            {
+                if (current != null) currentUserSid = current.User;
+            }
+            if (currentUserSid == null)
+            {
+                error = "Nao foi possivel identificar o SID do usuario atual.";
+                return false;
+            }
+
             using (Mutex m = TryOpenOrCreateCrossProcessMutex(mutexName, out error))
             {
                 if (m == null) return false;
+                byte[] sdBinary;
                 int win32Err;
-                if (!Kernel32Api.TryGetKernelObjectSddl(m.SafeWaitHandle.DangerousGetHandle(), out kernelSddl, out win32Err))
+                if (!Kernel32Api.TryGetKernelObjectSecurityInfo(m.SafeWaitHandle.DangerousGetHandle(), out sdBinary, out kernelSddl, out win32Err))
                 {
-                    error = "Falha ao ler SDDL do Mutex no kernel (Win32=" + win32Err + ").";
+                    error = "Falha ao ler descritor de seguranca do Mutex no kernel (Win32=" + win32Err + ").";
                     return false;
                 }
-                return true;
+
+                string evalDiag;
+                bool ok = Kernel32Api.EvaluateMutexSecurityDescriptor(
+                    sdBinary,
+                    kernelSddl,
+                    currentUserSid,
+                    out grantsExpectedUser,
+                    out hasUnauthorizedAccess,
+                    out labelBlocksMedium,
+                    out evalDiag);
+                if (!ok)
+                {
+                    error = evalDiag ?? "Descritor de seguranca do Mutex nao atende aos requisitos.";
+                }
+                return ok;
             }
         }
 
@@ -2304,25 +2354,37 @@ namespace SystemReduct.Services
 
                 if (createdNew)
                 {
-                    // AUD3.4-LOW-02: Verifica diretamente no kernel a DACL e a Mandatory Integrity Label efetivas.
-                    // Se o objeto resultante bloquear processos Medium (HI/SI) ou omitir o SID do usuario, falha fechado.
+                    // AUD3.4-LOW-02 / Etapa 3.7: Verifica diretamente no kernel a DACL BINARIA (via
+                    // SecurityIdentifier.Equals(), imune a aliases SDDL como LA/LG/SY/LS/NS) e a
+                    // Mandatory Integrity Label efetivas. Se falhar, descarta e retorna null (fail-closed).
+                    byte[] sdBinary;
                     string actualSddl;
                     int sddlErr;
-                    if (!Kernel32Api.TryGetKernelObjectSddl(atomicHandle.DangerousGetHandle(), out actualSddl, out sddlErr))
+                    if (!Kernel32Api.TryGetKernelObjectSecurityInfo(
+                        atomicHandle.DangerousGetHandle(),
+                        out sdBinary,
+                        out actualSddl,
+                        out sddlErr))
                     {
                         error = "Nao foi possivel confirmar DACL/Integrity Label do Mutex recem-criado no kernel (Win32=" + sddlErr + ").";
                         ApiLogger.Log("CONFIG", "ConfigService.Mutex()", error, false);
                         return null;
                     }
 
-                    bool hasUserSid = actualSddl.IndexOf(currentUserSid.Value, StringComparison.OrdinalIgnoreCase) >= 0;
-                    bool labelBlocksMedium =
-                        actualSddl.IndexOf(";HI)", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                        actualSddl.IndexOf(";SI)", StringComparison.OrdinalIgnoreCase) >= 0;
-
-                    if (!hasUserSid || labelBlocksMedium)
+                    bool grantsUser;
+                    bool hasUnauthorizedAccess;
+                    bool labelBlocksMedium;
+                    string evalDiag;
+                    if (!Kernel32Api.EvaluateMutexSecurityDescriptor(
+                        sdBinary,
+                        actualSddl,
+                        currentUserSid,
+                        out grantsUser,
+                        out hasUnauthorizedAccess,
+                        out labelBlocksMedium,
+                        out evalDiag))
                     {
-                        error = "Seguranca efetiva do Mutex no kernel incompativel com sincronizacao segura (SDDL=" + actualSddl + ").";
+                        error = "Seguranca efetiva do Mutex no kernel incompativel com sincronizacao segura (" + (evalDiag ?? "") + "; SDDL=" + actualSddl + ").";
                         ApiLogger.Log("CONFIG", "ConfigService.Mutex()", error, false);
                         return null;
                     }

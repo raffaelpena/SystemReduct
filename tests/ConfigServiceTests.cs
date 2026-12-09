@@ -65,6 +65,7 @@ namespace SystemReduct.Tests
             reg.AddRegression(Suite, "Conc01_AbsentOnDiskWithoutFingerprint_BlockedWhenValidFileAppears_AndAllowedWhenStillAbsent", Conc01_AbsentOnDiskWithoutFingerprint_BlockedWhenValidFileAppears_AndAllowedWhenStillAbsent);
             reg.AddRegression(Suite, "Conc02_CrossProcessMutex_AppliesUserOnlyDaclAndMediumIntegrityLabelAndAllowsRepeatedOpen", Conc02_CrossProcessMutex_AppliesUserOnlyDaclAndMediumIntegrityLabelAndAllowsRepeatedOpen);
             reg.AddRegression(Suite, "Conc02_AtomicMutexCreation_ValidatesIntegrityLevelAndRepeatedOpen", Conc02_AtomicMutexCreation_ValidatesIntegrityLevelAndRepeatedOpen);
+            reg.AddRegression(Suite, "Conc02_BinaryDaclInspection_HandlesSddlAliasesLaDenyAndBroadPermissions", Conc02_BinaryDaclInspection_HandlesSddlAliasesLaDenyAndBroadPermissions);
             reg.AddRegression(Suite, "Conc02_MutexAccessDenied_FailsClosedWithoutMutatingDisk", Conc02_MutexAccessDenied_FailsClosedWithoutMutatingDisk);
             reg.AddRegression(Suite, "Conc02_HighMediumIntegrityMutexSharing_Conditional", Conc02_HighMediumIntegrityMutexSharing_Conditional);
             reg.AddRegression(Suite, "Sec01_ConcurrentAncestorSwapAttemptDuringTraversal_NeverWritesOutsideTarget", Sec01_ConcurrentAncestorSwapAttemptDuringTraversal_NeverWritesOutsideTarget);
@@ -1505,26 +1506,25 @@ namespace SystemReduct.Tests
                 ConfigService svc1 = new ConfigService(dir);
                 ConfigService svc2 = new ConfigService(dir);
 
-                // 1. Verifica DACL e Mandatory Integrity Label diretamente no kernel
+                // 1. Verifica DACL BINARIA (via SecurityIdentifier.Equals, imune a aliases SDDL como LA) e Mandatory Integrity Label no kernel
                 string kernelSddl;
+                bool grantsUser;
+                bool hasUnauthorized;
+                bool labelBlocks;
                 string inspectErr;
                 Assert.True(
-                    ConfigService.TryInspectCrossProcessMutexSecurity(svc1.MutexName, out kernelSddl, out inspectErr),
+                    ConfigService.TryInspectCrossProcessMutexSecurity(
+                        svc1.MutexName,
+                        out kernelSddl,
+                        out grantsUser,
+                        out hasUnauthorized,
+                        out labelBlocks,
+                        out inspectErr),
                     "TryInspectCrossProcessMutexSecurity falhou: " + (inspectErr ?? ""));
 
-                string currentSid = WindowsIdentity.GetCurrent().User.Value;
-                Assert.Contains(currentSid, kernelSddl, "DACL efetiva do Mutex no kernel deve conceder acesso ao SID do usuario atual.");
-                Assert.False(kernelSddl.IndexOf(";;;WD)", StringComparison.OrdinalIgnoreCase) >= 0, "Mutex NAO pode conceder acesso a Everyone (WD).");
-                Assert.False(kernelSddl.IndexOf(";;;AU)", StringComparison.OrdinalIgnoreCase) >= 0, "Mutex NAO pode conceder acesso a Authenticated Users (AU).");
-                Assert.False(kernelSddl.IndexOf(";;;BU)", StringComparison.OrdinalIgnoreCase) >= 0, "Mutex NAO pode conceder acesso a Builtin Users (BU).");
-
-                // Em processo Medium/High (fora de AppContainer/Low), label efetivo deve ser Medium (ME);
-                // em sandbox Low Integrity, label e LW — em nenhum caso pode permanecer HI ou SI.
-                bool hasAccessibleLabel =
-                    kernelSddl.IndexOf(";ME)", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                    kernelSddl.IndexOf(";LW)", StringComparison.OrdinalIgnoreCase) >= 0;
-                Assert.True(hasAccessibleLabel, "Mandatory Integrity Label efetiva no kernel deve ser Medium (ME) ou Low (LW), nunca High. SDDL=" + kernelSddl);
-                Assert.False(kernelSddl.IndexOf(";HI)", StringComparison.OrdinalIgnoreCase) >= 0, "Mutex NAO pode permanecer com High Integrity Label (HI).");
+                Assert.True(grantsUser, "DACL binaria efetiva do Mutex deve conceder SYNCHRONIZE|MODIFY ao SID do usuario atual. SDDL=" + kernelSddl);
+                Assert.False(hasUnauthorized, "DACL binaria do Mutex NAO pode conceder permissoes amplas/nao autorizadas. SDDL=" + kernelSddl);
+                Assert.False(labelBlocks, "Mandatory Integrity Label efetiva no kernel deve permitir acesso Medium (ME ou LW), nunca HI/SI. SDDL=" + kernelSddl);
 
                 // 2. Abertura repetida e concorrente no mesmo nivel de integridade (sem UnauthorizedAccessException)
                 Assert.True(svc1.Save(new AppConfig { AutoCleanRamThreshold = 73 }), "Save 1 deve suceder.");
@@ -1586,13 +1586,33 @@ namespace SystemReduct.Tests
                     "Criacao atomica inicial do Mutex falhou (Win32=" + err1 + ").");
                 Assert.True(created1, "Primeira criacao deve reportar createdNew=true.");
 
+                byte[] sdBinary;
                 string sddl;
                 int sddlErr;
                 Assert.True(
-                    Kernel32Api.TryGetKernelObjectSddl(h1.DangerousGetHandle(), out sddl, out sddlErr),
-                    "Leitura do SDDL efetivo no kernel falhou (Win32=" + sddlErr + ").");
+                    Kernel32Api.TryGetKernelObjectSecurityInfo(h1.DangerousGetHandle(), out sdBinary, out sddl, out sddlErr),
+                    "Leitura do descritor binario/SDDL efetivo no kernel falhou (Win32=" + sddlErr + ").");
 
-                Assert.Contains(currentSid, sddl, "DACL atomica deve conter o SID do usuario atual.");
+                bool grantsUser;
+                bool hasUnauthorized;
+                bool labelBlocks;
+                string evalDiag;
+                SecurityIdentifier currentUserSid = WindowsIdentity.GetCurrent().User;
+                Assert.True(
+                    Kernel32Api.EvaluateMutexSecurityDescriptor(
+                        sdBinary,
+                        sddl,
+                        currentUserSid,
+                        out grantsUser,
+                        out hasUnauthorized,
+                        out labelBlocks,
+                        out evalDiag),
+                    "Avaliacao binaria do descritor atomico falhou: " + (evalDiag ?? "") + " SDDL=" + sddl);
+
+                Assert.True(grantsUser, "DACL binaria atomica deve conceder acesso ao SID do usuario atual (inclusive quando SDDL usar alias LA). SDDL=" + sddl);
+                Assert.False(hasUnauthorized, "DACL binaria atomica nao pode conceder acesso amplo. SDDL=" + sddl);
+                Assert.False(labelBlocks, "Integrity Label atomica nao pode bloquear Medium. SDDL=" + sddl);
+
                 if (rid >= Kernel32Api.SECURITY_MANDATORY_MEDIUM_RID)
                 {
                     Assert.Contains(";ME)", sddl, "Em processo Medium/High, criacao atomica DEVE aplicar Mandatory Integrity Label Medium (ME). SDDL=" + sddl);
@@ -1622,6 +1642,102 @@ namespace SystemReduct.Tests
             {
                 if (h2 != null) h2.Dispose();
                 if (h1 != null) h1.Dispose();
+            }
+        }
+
+        private static void Conc02_BinaryDaclInspection_HandlesSddlAliasesLaDenyAndBroadPermissions()
+        {
+            // 1. Reproducao exata do SDDL retornado pelo Windows Server 2025 (Builtin Administrator -500 -> alias 'LA'):
+            //    'D:(A;;0x1f0001;;;LA)S:AI(ML;;NW;;;ME)'
+            const string laSddl = "D:(A;;0x1f0001;;;LA)S:AI(ML;;NW;;;ME)";
+            byte[] laBinary = ConvertSddlToBinary(laSddl);
+            RawSecurityDescriptor laRsd = new RawSecurityDescriptor(laBinary, 0);
+            CommonAce laAce = laRsd.DiscretionaryAcl[0] as CommonAce;
+            Assert.NotNull(laAce, "Descritor binario de LA deve conter CommonAce.");
+            SecurityIdentifier localAdminSid = laAce.SecurityIdentifier;
+            Assert.True(localAdminSid.Value.EndsWith("-500", StringComparison.Ordinal), "Alias SDDL 'LA' deve decodificar para SID terminado em -500.");
+
+            bool grants;
+            bool unauth;
+            bool blocksMed;
+            string diag;
+            Assert.True(
+                Kernel32Api.EvaluateMutexSecurityDescriptor(laBinary, laSddl, localAdminSid, out grants, out unauth, out blocksMed, out diag),
+                "Inspecao binaria DEVE aprovar SDDL com alias LA quando comparado com o SID -500 real: " + (diag ?? ""));
+            Assert.True(grants, "LA deve conceder direitos requeridos ao SID -500.");
+            Assert.False(unauth, "LA exclusivo nao possui acesso amplo.");
+            Assert.False(blocksMed, "Label ME nao bloqueia Medium.");
+
+            // 2. ACE Deny antes de Allow para o mesmo usuario deve ser rejeitada
+            string userSidStr = WindowsIdentity.GetCurrent().User.Value;
+            SecurityIdentifier userSid = WindowsIdentity.GetCurrent().User;
+            string denySddl = "D:(D;;0x00100001;;;" + userSidStr + ")(A;;0x1f0001;;;" + userSidStr + ")S:(ML;;NW;;;ME)";
+            Assert.False(
+                Kernel32Api.EvaluateMutexSecurityDescriptor(ConvertSddlToBinary(denySddl), denySddl, userSid, out grants, out unauth, out blocksMed, out diag),
+                "ACE Deny precedendo Allow deve impedir aprovacao do descritor.");
+            Assert.False(grants, "grantsExpectedUser deve ser false quando negado por Deny ACE.");
+
+            // 3. Permissoes amplas nao autorizadas (Everyone WD, Authenticated Users AU, Builtin Users BU, e herdada ID para WD) devem ser rejeitadas
+            string[] broadSddls = new string[]
+            {
+                "D:(A;;0x1f0001;;;" + userSidStr + ")(A;;0x1f0001;;;WD)S:(ML;;NW;;;ME)",
+                "D:(A;;0x1f0001;;;" + userSidStr + ")(A;;0x00100001;;;AU)S:(ML;;NW;;;ME)",
+                "D:(A;;0x1f0001;;;" + userSidStr + ")(A;;0x00100001;;;BU)S:(ML;;NW;;;ME)",
+                "D:AI(A;;0x1f0001;;;" + userSidStr + ")(A;ID;0x00100001;;;WD)S:(ML;;NW;;;ME)"
+            };
+            for (int i = 0; i < broadSddls.Length; i++)
+            {
+                Assert.False(
+                    Kernel32Api.EvaluateMutexSecurityDescriptor(ConvertSddlToBinary(broadSddls[i]), broadSddls[i], userSid, out grants, out unauth, out blocksMed, out diag),
+                    "Permissao ampla nao autorizada deve ser rejeitada (caso " + i + ").");
+                Assert.True(unauth, "hasUnauthorizedAccess deve ser true para permissao ampla (caso " + i + ").");
+            }
+
+            // 4. ACE herdada para LocalSystem (SY) + usuario esperado deve ser aceita (comportamento de sandbox/sessao)
+            string inheritedSySddl = "D:AI(A;;0x1f0001;;;" + userSidStr + ")(A;ID;0x1f0001;;;SY)S:(ML;;NW;;;ME)";
+            Assert.True(
+                Kernel32Api.EvaluateMutexSecurityDescriptor(ConvertSddlToBinary(inheritedSySddl), inheritedSySddl, userSid, out grants, out unauth, out blocksMed, out diag),
+                "ACE herdada apenas para LocalSystem (SY) + usuario atual deve ser aceita: " + (diag ?? ""));
+
+            // 5. Mandatory Integrity Label High (HI) ou ausente deve ser rejeitada (fail-closed)
+            string hiSddl = "D:(A;;0x1f0001;;;" + userSidStr + ")S:(ML;;NW;;;HI)";
+            Assert.False(
+                Kernel32Api.EvaluateMutexSecurityDescriptor(ConvertSddlToBinary(hiSddl), hiSddl, userSid, out grants, out unauth, out blocksMed, out diag),
+                "Label High (HI) deve ser rejeitada.");
+            Assert.True(blocksMed, "labelBlocksMedium deve ser true para HI.");
+
+            string noLabelSddl = "D:(A;;0x1f0001;;;" + userSidStr + ")";
+            Assert.False(
+                Kernel32Api.EvaluateMutexSecurityDescriptor(ConvertSddlToBinary(noLabelSddl), noLabelSddl, userSid, out grants, out unauth, out blocksMed, out diag),
+                "Ausencia de Mandatory Integrity Label deve falhar fechado.");
+            Assert.True(blocksMed, "labelBlocksMedium deve ser true quando label ausente.");
+
+            // 6. DACL nula (sem protecao) deve ser rejeitada (fail-closed)
+            RawSecurityDescriptor nullDaclRsd = new RawSecurityDescriptor(ControlFlags.None, userSid, userSid, null, null);
+            byte[] nullDaclBytes = new byte[nullDaclRsd.BinaryLength];
+            nullDaclRsd.GetBinaryForm(nullDaclBytes, 0);
+            Assert.False(
+                Kernel32Api.EvaluateMutexSecurityDescriptor(nullDaclBytes, "S:(ML;;NW;;;ME)", userSid, out grants, out unauth, out blocksMed, out diag),
+                "DACL nula deve ser rejeitada em modo fail-closed.");
+            Assert.True(unauth, "DACL nula deve sinalizar hasUnauthorizedAccess=true.");
+        }
+
+        private static byte[] ConvertSddlToBinary(string sddl)
+        {
+            IntPtr pSd;
+            uint sdSize;
+            Assert.True(
+                Kernel32Api.ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, 1, out pSd, out sdSize) && pSd != IntPtr.Zero,
+                "ConvertStringSecurityDescriptorToSecurityDescriptorW falhou para SDDL: " + sddl);
+            try
+            {
+                byte[] bytes = new byte[sdSize];
+                Marshal.Copy(pSd, bytes, 0, (int)sdSize);
+                return bytes;
+            }
+            finally
+            {
+                Kernel32Api.LocalFree(pSd);
             }
         }
 
@@ -1689,8 +1805,14 @@ namespace SystemReduct.Tests
                 throw new TestSkippedException("powershell.exe nao encontrado em System32.");
             }
 
+            Console.WriteLine(string.Format(
+                "       [HIGH<->MEDIUM] Processo principal: Integrity={0} (RID=0x{1:X}), User={2}",
+                currentLevel,
+                currentRid,
+                WindowsIdentity.GetCurrent().User.Value));
+
             // =========================================================================
-            // SENTIDO 1: Processo HIGH cria e mantem o Mutex -> Processo MEDIUM tenta adquirir
+            // CENARIO A (Sentido 1): Processo HIGH cria e mantem o Mutex -> Processo MEDIUM tenta adquirir
             // =========================================================================
             string dir1 = CreateIsolatedTempDir();
             try
@@ -1700,7 +1822,7 @@ namespace SystemReduct.Tests
                 string sddlErr;
                 Assert.True(
                     ConfigService.TryInspectCrossProcessMutexSecurity(highSvc1.MutexName, out highSddl, out sddlErr),
-                    "Inspecao SDDL do Mutex em processo High falhou: " + (sddlErr ?? ""));
+                    "Inspecao SDDL/binaria do Mutex em processo High falhou: " + (sddlErr ?? ""));
                 Assert.Contains(";ME)", highSddl, "Mutex criado por High Integrity DEVE ter label Medium (ME). SDDL=" + highSddl);
 
                 string blockedFlag = Path.Combine(dir1, "s1_medium_blocked.txt");
@@ -1722,7 +1844,7 @@ namespace SystemReduct.Tests
 
                 using (Mutex highMutex = WrapSafeWaitHandleAsMutex(hHighMutex))
                 {
-                    Assert.True(highMutex.WaitOne(5000), "High deveria adquirir o Mutex no Sentido 1.");
+                    Assert.True(highMutex.WaitOne(5000), "High deveria adquirir o Mutex no Cenario A.");
                     bool released = false;
                     try
                     {
@@ -1757,7 +1879,7 @@ namespace SystemReduct.Tests
                             bool sawBlocked = WaitForFile(blockedFlag, 10000);
                             if (!sawBlocked && File.Exists(errFile1))
                             {
-                                Assert.True(false, "Falha no processo Medium (Sentido 1): " + File.ReadAllText(errFile1));
+                                Assert.True(false, "Falha no processo Medium (Cenario A): " + File.ReadAllText(errFile1));
                             }
                             Assert.True(sawBlocked, "Processo Medium deveria confirmar bloqueio (Timeout) enquanto High mantinha o Mutex.");
 
@@ -1768,19 +1890,24 @@ namespace SystemReduct.Tests
                             released = true;
                             File.WriteAllText(releaseFlag, "RELEASED");
 
-                            Assert.True(medProc1.WaitForExit(15000), "Processo Medium (Sentido 1) deveria encerrar.");
+                            Assert.True(medProc1.WaitForExit(15000), "Processo Medium (Cenario A) deveria encerrar.");
                             medExit1 = medProc1.ExitCode;
                         }
 
                         if (medExit1 != 0)
                         {
                             string detail = File.Exists(errFile1) ? File.ReadAllText(errFile1) : ("exitCode=" + medExit1);
-                            Assert.True(false, "Processo Medium (Sentido 1) falhou: " + detail);
+                            Assert.True(false, "Processo Medium (Cenario A) falhou: " + detail);
                         }
 
-                        Assert.True(File.Exists(ridFile1), "RID do processo Medium (Sentido 1) deve ser registrado.");
-                        Assert.Contains("0x2000:Medium", File.ReadAllText(ridFile1), "Processo filho (Sentido 1) deve ter executado em Medium Integrity.");
+                        string rid1Text = File.ReadAllText(ridFile1);
+                        Assert.Contains("0x2000:Medium", rid1Text, "Processo filho (Cenario A) deve ter executado em Medium Integrity.");
                         Assert.Equal(88.0, highSvc1.Load().AutoCleanRamThreshold, "High deve ler o valor gravado por Medium apos liberacao.");
+                        Console.WriteLine(string.Format(
+                            "       [CENARIO A PASS] High (0x{0:X}) bloqueou Medium ({1}) via Mutex ({2}); apos liberacao Medium salvou 88.",
+                            currentRid,
+                            rid1Text,
+                            highSddl));
                     }
                     finally
                     {
@@ -1794,7 +1921,7 @@ namespace SystemReduct.Tests
             }
 
             // =========================================================================
-            // SENTIDO 2: Processo MEDIUM cria e mantem o Mutex -> Processo HIGH tenta adquirir
+            // CENARIO B (Sentido 2): Processo MEDIUM cria e mantem o Mutex -> Processo HIGH tenta adquirir
             // =========================================================================
             string dir2 = CreateIsolatedTempDir();
             try
@@ -1803,6 +1930,7 @@ namespace SystemReduct.Tests
                 string heldFlag2 = Path.Combine(dir2, "s2_medium_held.txt");
                 string highProbedFlag2 = Path.Combine(dir2, "s2_high_probed.txt");
                 string ridFile2 = Path.Combine(dir2, "s2_medium_rid.txt");
+                string sddlFile2 = Path.Combine(dir2, "s2_medium_sddl.txt");
                 string errFile2 = Path.Combine(dir2, "s2_medium_err.txt");
 
                 string medScript2 =
@@ -1813,11 +1941,14 @@ namespace SystemReduct.Tests
                     "[IO.File]::WriteAllText('" + ridFile2.Replace("'", "''") + "', ('0x' + $rid.ToString('X') + ':' + $lvl)); " +
                     "if ($rid -ne 0x2000) { throw ('Filho nao executou em Medium Integrity: ' + $rid.ToString('X')) } " +
                     "$s = New-Object SystemReduct.Services.ConfigService('" + dir2.Replace("'", "''") + "', $null, 250); " +
-                    "$sddl = $null; $iErr = $null; " +
-                    "if (-not [SystemReduct.Services.ConfigService]::TryInspectCrossProcessMutexSecurity($s.MutexName, [ref]$sddl, [ref]$iErr)) { throw ('SDDL fail: ' + $iErr) } " +
-                    "if ($sddl.IndexOf(';ME)', [StringComparison]::OrdinalIgnoreCase) -lt 0) { throw ('Medium Mutex sem label ME: ' + $sddl) } " +
-                    "$m = New-Object System.Threading.Mutex($false, $s.MutexName); " +
-                    "if (-not $m.WaitOne(5000)) { throw 'Medium nao adquiriu proprio Mutex' } " +
+                    "$sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value; " +
+                    "$hMed = $null; $cNew = $false; $cErr = 0; " +
+                    "if (-not [SystemReduct.Native.Kernel32Api]::TryCreateCrossProcessMutexAtomic($s.MutexName, $sid, [ref]$hMed, [ref]$cNew, [ref]$cErr)) { throw ('Atomic create fail Win32=' + $cErr) } " +
+                    "$sddl = $null; $sErr = 0; " +
+                    "$null = [SystemReduct.Native.Kernel32Api]::TryGetKernelObjectSddl($hMed.DangerousGetHandle(), [ref]$sddl, [ref]$sErr); " +
+                    "[IO.File]::WriteAllText('" + sddlFile2.Replace("'", "''") + "', ($sddl + '')); " +
+                    "$m = New-Object System.Threading.Mutex($false); $oldH = $m.SafeWaitHandle; $m.SafeWaitHandle = $hMed; if ($oldH -ne $null) { $oldH.Dispose() }; " +
+                    "if (-not $m.WaitOne(5000)) { throw 'Medium nao adquiriu proprio Mutex atomico' } " +
                     "try { " +
                     "[IO.File]::WriteAllText('" + heldFlag2.Replace("'", "''") + "', 'HELD'); " +
                     "for ($i = 0; $i -lt 100 -and -not (Test-Path '" + highProbedFlag2.Replace("'", "''") + "'); $i++) { Start-Sleep -Milliseconds 100 } " +
@@ -1831,14 +1962,14 @@ namespace SystemReduct.Tests
                 int medExit2;
                 using (Process medProc2 = StartMediumIntegrityPowerShell(psExe, medScript2, out medPid2, out launchErr2))
                 {
-                    Assert.NotNull(medProc2, "Spawn de processo Medium (Sentido 2) falhou: " + launchErr2);
+                    Assert.NotNull(medProc2, "Spawn de processo Medium (Cenario B) falhou: " + launchErr2);
 
                     bool medHeld = WaitForFile(heldFlag2, 10000);
                     if (!medHeld && File.Exists(errFile2))
                     {
-                        Assert.True(false, "Falha no processo Medium (Sentido 2): " + File.ReadAllText(errFile2));
+                        Assert.True(false, "Falha no processo Medium (Cenario B): " + File.ReadAllText(errFile2));
                     }
-                    Assert.True(medHeld, "Processo Medium deveria criar e segurar o Mutex no Sentido 2.");
+                    Assert.True(medHeld, "Processo Medium deveria criar e segurar o Mutex no Cenario B.");
 
                     // High tenta salvar enquanto Medium mantem o Mutex -> DEVE ser bloqueado (Timeout)!
                     string highErr;
@@ -1847,22 +1978,29 @@ namespace SystemReduct.Tests
                     Assert.Contains("Timeout", highErr, "Bloqueio de High deve diagnosticar Timeout.");
 
                     File.WriteAllText(highProbedFlag2, "PROBED");
-                    Assert.True(medProc2.WaitForExit(15000), "Processo Medium (Sentido 2) deveria encerrar.");
+                    Assert.True(medProc2.WaitForExit(15000), "Processo Medium (Cenario B) deveria encerrar.");
                     medExit2 = medProc2.ExitCode;
                 }
 
                 if (medExit2 != 0)
                 {
                     string detail = File.Exists(errFile2) ? File.ReadAllText(errFile2) : ("exitCode=" + medExit2);
-                    Assert.True(false, "Processo Medium (Sentido 2) falhou: " + detail);
+                    Assert.True(false, "Processo Medium (Cenario B) falhou: " + detail);
                 }
 
-                Assert.Contains("0x2000:Medium", File.ReadAllText(ridFile2), "Processo filho (Sentido 2) deve ter executado em Medium Integrity.");
+                string rid2Text = File.ReadAllText(ridFile2);
+                string sddl2Text = File.Exists(sddlFile2) ? File.ReadAllText(sddlFile2) : "";
+                Assert.Contains("0x2000:Medium", rid2Text, "Processo filho (Cenario B) deve ter executado em Medium Integrity.");
                 AppConfig afterMed = highSvc2.Load();
                 Assert.Equal(91.0, afterMed.AutoCleanRamThreshold, "High deve ler valor 91 gravado por Medium.");
                 afterMed.AutoCleanRamThreshold = 93;
                 Assert.True(highSvc2.Save(afterMed), "High deve conseguir adquirir Mutex e salvar apos Medium liberar.");
                 Assert.Equal(93.0, highSvc2.Load().AutoCleanRamThreshold, "Valor 93 gravado por High deve persistir.");
+                Console.WriteLine(string.Format(
+                    "       [CENARIO B PASS] Medium ({0}) bloqueou High (0x{1:X}) via Mutex ({2}); apos liberacao High leu 91 e salvou 93.",
+                    rid2Text,
+                    currentRid,
+                    sddl2Text));
             }
             finally
             {
@@ -1870,35 +2008,91 @@ namespace SystemReduct.Tests
             }
 
             // =========================================================================
-            // SENTIDO 3: Encerramento inesperado (AbandonedMutex) Medium -> High
+            // CENARIO C (Sentido 3): Encerramento inesperado (AbandonedMutexException) Medium -> High
             // =========================================================================
             string dir3 = CreateIsolatedTempDir();
             try
             {
                 ConfigService highSvc3 = new ConfigService(dir3, null, 2000);
-                Assert.True(highSvc3.Save(new AppConfig { AutoCleanRamThreshold = 78 }), "Save inicial Sentido 3.");
+                Assert.True(highSvc3.Save(new AppConfig { AutoCleanRamThreshold = 78 }), "Save inicial Cenario C.");
                 string abFlag3 = Path.Combine(dir3, "s3_abandoned.txt");
+                string ridFile3 = Path.Combine(dir3, "s3_medium_rid.txt");
+                string errFile3 = Path.Combine(dir3, "s3_medium_err.txt");
 
-                string medScript3 =
-                    "[System.Reflection.Assembly]::LoadFrom('" + exePath.Replace("'", "''") + "') | Out-Null; " +
-                    "$s = New-Object SystemReduct.Services.ConfigService('" + dir3.Replace("'", "''") + "'); " +
-                    "$m = [System.Threading.Mutex]::OpenExisting($s.MutexName, [System.Security.AccessControl.MutexRights]::Synchronize -bor [System.Security.AccessControl.MutexRights]::Modify); " +
-                    "if ($m.WaitOne(5000)) { [IO.File]::WriteAllText('" + abFlag3.Replace("'", "''") + "', 'ABANDON'); [Environment]::Exit(0) } " +
-                    "[Environment]::Exit(5)";
+                // High mantem um handle watcher aberto (SEM WaitOne) para que o objeto kernel do Mutex
+                // sobreviva no estado ABANDONED quando o processo filho Medium encerrar abruptamente.
+                SafeWaitHandle hWatch;
+                bool wCreated;
+                int wErr;
+                Assert.True(
+                    Kernel32Api.TryCreateCrossProcessMutexAtomic(
+                        highSvc3.MutexName,
+                        WindowsIdentity.GetCurrent().User.Value,
+                        out hWatch,
+                        out wCreated,
+                        out wErr),
+                    "High deveria manter handle watcher aberto para Cenario C (Win32=" + wErr + ").");
 
-                int medPid3;
-                string launchErr3;
-                using (Process medProc3 = StartMediumIntegrityPowerShell(psExe, medScript3, out medPid3, out launchErr3))
+                using (Mutex watcherHandle = WrapSafeWaitHandleAsMutex(hWatch))
                 {
-                    Assert.NotNull(medProc3, "Spawn de processo Medium (Sentido 3) falhou: " + launchErr3);
-                    Assert.True(medProc3.WaitForExit(15000), "Processo Medium (Sentido 3) deveria encerrar abruptamente.");
-                }
+                    string medScript3 =
+                        "try { " +
+                        "[System.Reflection.Assembly]::LoadFrom('" + exePath.Replace("'", "''") + "') | Out-Null; " +
+                        "$rid = [uint32]0; $lvl = ''; " +
+                        "$null = [SystemReduct.Native.Kernel32Api]::TryGetCurrentProcessIntegrityLevel([ref]$rid, [ref]$lvl); " +
+                        "[IO.File]::WriteAllText('" + ridFile3.Replace("'", "''") + "', ('0x' + $rid.ToString('X') + ':' + $lvl)); " +
+                        "if ($rid -ne 0x2000) { throw ('Filho nao executou em Medium Integrity: ' + $rid.ToString('X')) } " +
+                        "$s = New-Object SystemReduct.Services.ConfigService('" + dir3.Replace("'", "''") + "'); " +
+                        "$m = [System.Threading.Mutex]::OpenExisting($s.MutexName, [System.Security.AccessControl.MutexRights]::Synchronize -bor [System.Security.AccessControl.MutexRights]::Modify); " +
+                        "if ($m.WaitOne(5000)) { [IO.File]::WriteAllText('" + abFlag3.Replace("'", "''") + "', 'ABANDON'); [Environment]::Exit(0) } " +
+                        "throw 'Medium nao adquiriu Mutex para abandonar'; " +
+                        "} catch { [IO.File]::WriteAllText('" + errFile3.Replace("'", "''") + "', $_.Exception.ToString()); [Environment]::Exit(5) }";
 
-                Assert.True(File.Exists(abFlag3), "Processo Medium deveria ter adquirido o Mutex antes de abandonar.");
-                AppConfig rec3 = highSvc3.Load();
-                Assert.Equal(78.0, rec3.AutoCleanRamThreshold, "High deve recuperar Mutex abandonado por Medium mantendo integridade.");
-                rec3.AutoCleanRamThreshold = 87;
-                Assert.True(highSvc3.Save(rec3), "High deve salvar normalmente apos adquirir Mutex abandonado por Medium.");
+                    int medPid3;
+                    string launchErr3;
+                    int medExit3;
+                    using (Process medProc3 = StartMediumIntegrityPowerShell(psExe, medScript3, out medPid3, out launchErr3))
+                    {
+                        Assert.NotNull(medProc3, "Spawn de processo Medium (Cenario C) falhou: " + launchErr3);
+                        Assert.True(medProc3.WaitForExit(15000), "Processo Medium (Cenario C) deveria encerrar abruptamente.");
+                        medExit3 = medProc3.ExitCode;
+                    }
+
+                    if (medExit3 != 0)
+                    {
+                        string detail = File.Exists(errFile3) ? File.ReadAllText(errFile3) : ("exitCode=" + medExit3);
+                        Assert.True(false, "Processo Medium (Cenario C) falhou: " + detail);
+                    }
+
+                    string rid3Text = File.ReadAllText(ridFile3);
+                    Assert.Contains("0x2000:Medium", rid3Text, "Processo filho (Cenario C) deve ter executado em Medium Integrity.");
+                    Assert.True(File.Exists(abFlag3), "Processo Medium deveria ter adquirido o Mutex antes de abandonar.");
+
+                    ApiLogger.Clear();
+                    AppConfig rec3 = highSvc3.Load();
+                    Assert.Equal(78.0, rec3.AutoCleanRamThreshold, "High deve recuperar Mutex abandonado por Medium mantendo integridade.");
+
+                    bool sawAbandonedLog = false;
+                    List<ApiLogEntry> logEntries = ApiLogger.GetSnapshot();
+                    for (int i = 0; i < logEntries.Count; i++)
+                    {
+                        if (logEntries[i].Result != null &&
+                            logEntries[i].Result.IndexOf("Mutex abandonado", StringComparison.OrdinalIgnoreCase) >= 0)
+                        {
+                            sawAbandonedLog = true;
+                            break;
+                        }
+                    }
+                    Assert.True(sawAbandonedLog, "ConfigService DEVE ter recebido e registrado AbandonedMutexException do processo Medium encerrado abruptamente.");
+
+                    rec3.AutoCleanRamThreshold = 87;
+                    Assert.True(highSvc3.Save(rec3), "High deve salvar normalmente apos adquirir Mutex abandonado por Medium.");
+                    Assert.Equal(87.0, highSvc3.Load().AutoCleanRamThreshold, "Dados salvos apos recuperacao de abandono devem persistir.");
+                    Console.WriteLine(string.Format(
+                        "       [CENARIO C PASS] Medium ({0}) abandonou Mutex; High (0x{1:X}) capturou AbandonedMutexException, preservou 78 e salvou 87.",
+                        rid3Text,
+                        currentRid));
+                }
             }
             finally
             {

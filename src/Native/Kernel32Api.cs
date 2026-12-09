@@ -1,6 +1,7 @@
 using System;
 using System.Runtime.InteropServices;
 using System.Security.AccessControl;
+using System.Security.Principal;
 using System.Text;
 using Microsoft.Win32.SafeHandles;
 
@@ -531,6 +532,22 @@ namespace SystemReduct.Native
         /// </summary>
         public static bool TryGetKernelObjectSddl(IntPtr handle, out string sddl, out int win32Error)
         {
+            byte[] sdBinary;
+            return TryGetKernelObjectSecurityInfo(handle, out sdBinary, out sddl, out win32Error);
+        }
+
+        /// <summary>
+        /// Consulta diretamente no kernel o descritor binario (DACL + Mandatory Integrity Label) e o SDDL
+        /// de um objeto kernel em uma unica chamada a GetSecurityInfo, permitindo comparacao binaria de SIDs
+        /// independente de aliases SDDL (como LA, LG, SY, LS, NS).
+        /// </summary>
+        public static bool TryGetKernelObjectSecurityInfo(
+            IntPtr handle,
+            out byte[] sdBinary,
+            out string sddl,
+            out int win32Error)
+        {
+            sdBinary = null;
             sddl = null;
             win32Error = 0;
             if (handle == IntPtr.Zero || handle == INVALID_HANDLE_VALUE)
@@ -565,6 +582,16 @@ namespace SystemReduct.Native
 
             try
             {
+                uint sdLen = GetSecurityDescriptorLength(pSd);
+                if (sdLen == 0 || sdLen > 1024 * 1024)
+                {
+                    win32Error = 1338; // ERROR_INVALID_SECURITY_DESCR
+                    return false;
+                }
+
+                byte[] copied = new byte[sdLen];
+                Marshal.Copy(pSd, copied, 0, (int)sdLen);
+
                 IntPtr pStr = IntPtr.Zero;
                 uint strLen;
                 if (!ConvertSecurityDescriptorToStringSecurityDescriptorW(pSd, 1, secInfo, out pStr, out strLen) || pStr == IntPtr.Zero)
@@ -576,7 +603,13 @@ namespace SystemReduct.Native
                 try
                 {
                     sddl = Marshal.PtrToStringUni(pStr);
-                    return !string.IsNullOrEmpty(sddl);
+                    if (string.IsNullOrEmpty(sddl))
+                    {
+                        win32Error = 1338;
+                        return false;
+                    }
+                    sdBinary = copied;
+                    return true;
                 }
                 finally
                 {
@@ -587,6 +620,195 @@ namespace SystemReduct.Native
             {
                 LocalFree(pSd);
             }
+        }
+
+        /// <summary>
+        /// Inspeciona a DACL binaria (RawSecurityDescriptor) e a Mandatory Integrity Label de um Mutex:
+        /// - Compara SIDs via SecurityIdentifier.Equals() (imune a aliases SDDL como LA/LG/SY/LS/NS).
+        /// - Avalia ACEs Allow e Deny (explicitas e herdadas) na ordem canonica da DACL.
+        /// - Exige SYNCHRONIZE | MUTEX_MODIFY_STATE efetivos para expectedUserSid.
+        /// - Rejeita DACL nula, ACEs desconhecidas e permissoes amplas nao autorizadas (WD/AU/BU/outros usuarios).
+        /// - Rejeita Mandatory Integrity Label acima de Medium (HI/SI) ou ausente (fail-closed).
+        /// </summary>
+        public static bool EvaluateMutexSecurityDescriptor(
+            byte[] sdBinary,
+            string sddl,
+            SecurityIdentifier expectedUserSid,
+            out bool grantsExpectedUser,
+            out bool hasUnauthorizedAccess,
+            out bool labelBlocksMedium,
+            out string diagnostic)
+        {
+            grantsExpectedUser = false;
+            hasUnauthorizedAccess = false;
+            labelBlocksMedium = true;
+            diagnostic = null;
+
+            if (expectedUserSid == null)
+            {
+                diagnostic = "SID de usuario esperado e nulo.";
+                return false;
+            }
+
+            if (sdBinary == null || sdBinary.Length == 0)
+            {
+                diagnostic = "Descritor binario do Mutex vazio ou nulo.";
+                return false;
+            }
+
+            const int SYNCHRONIZE = 0x00100000;
+            const int MUTEX_MODIFY_STATE = 0x00000001;
+            const int REQUIRED_MUTEX_RIGHTS = SYNCHRONIZE | MUTEX_MODIFY_STATE;
+
+            try
+            {
+                RawSecurityDescriptor rsd = new RawSecurityDescriptor(sdBinary, 0);
+
+                // DACL ausente/nula no Windows concede acesso irrestrito a Everyone -> fail-closed
+                if ((rsd.ControlFlags & ControlFlags.DiscretionaryAclPresent) == 0 || rsd.DiscretionaryAcl == null)
+                {
+                    hasUnauthorizedAccess = true;
+                    diagnostic = "DACL ausente ou nula no descritor do Mutex (acesso irrestrito).";
+                    return false;
+                }
+
+                SecurityIdentifier worldSid = new SecurityIdentifier(WellKnownSidType.WorldSid, null);
+                SecurityIdentifier authUsersSid = new SecurityIdentifier(WellKnownSidType.AuthenticatedUserSid, null);
+                SecurityIdentifier localSystemSid = new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null);
+
+                int allowedForUser = 0;
+                int deniedForUser = 0;
+
+                for (int i = 0; i < rsd.DiscretionaryAcl.Count; i++)
+                {
+                    GenericAce rawAce = rsd.DiscretionaryAcl[i];
+                    if (rawAce == null) continue;
+                    if ((rawAce.AceFlags & AceFlags.InheritOnly) != 0) continue;
+
+                    CommonAce ace = rawAce as CommonAce;
+                    if (ace == null)
+                    {
+                        hasUnauthorizedAccess = true;
+                        diagnostic = "ACE nao-padrao encontrada na DACL do Mutex; recusado em modo fail-closed.";
+                        return false;
+                    }
+
+                    if (ace.AceQualifier != AceQualifier.AccessAllowed && ace.AceQualifier != AceQualifier.AccessDenied)
+                    {
+                        continue;
+                    }
+
+                    int effectiveMask = MapMutexGenericRights(ace.AccessMask);
+                    if (effectiveMask == 0) continue;
+
+                    SecurityIdentifier aceSid = ace.SecurityIdentifier;
+                    if (aceSid == null)
+                    {
+                        hasUnauthorizedAccess = true;
+                        diagnostic = "ACE sem SID valido na DACL do Mutex.";
+                        return false;
+                    }
+
+                    bool appliesToExpectedUser =
+                        aceSid.Equals(expectedUserSid) ||
+                        (ace.AceQualifier == AceQualifier.AccessDenied &&
+                         (aceSid.Equals(worldSid) || aceSid.Equals(authUsersSid)));
+
+                    if (ace.AceQualifier == AceQualifier.AccessDenied)
+                    {
+                        if (appliesToExpectedUser)
+                        {
+                            deniedForUser |= (effectiveMask & ~allowedForUser);
+                        }
+                    }
+                    else if (ace.AceQualifier == AceQualifier.AccessAllowed)
+                    {
+                        if (aceSid.Equals(expectedUserSid))
+                        {
+                            allowedForUser |= (effectiveMask & ~deniedForUser);
+                        }
+                        else if (!IsAllowedAuxiliaryMutexSid(aceSid, localSystemSid))
+                        {
+                            hasUnauthorizedAccess = true;
+                            diagnostic = "DACL do Mutex concede permissao nao autorizada para SID " + aceSid.Value + " (mask=0x" + effectiveMask.ToString("X") + ").";
+                        }
+                    }
+                }
+
+                grantsExpectedUser = ((allowedForUser & REQUIRED_MUTEX_RIGHTS) == REQUIRED_MUTEX_RIGHTS);
+
+                // Avaliacao da Mandatory Integrity Label: exige Medium (ME) ou Low (LW), rejeita HI/SI ou ausente
+                if (string.IsNullOrEmpty(sddl))
+                {
+                    labelBlocksMedium = true;
+                }
+                else
+                {
+                    bool hasBlockingLabel =
+                        sddl.IndexOf(";HI)", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        sddl.IndexOf(";SI)", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        sddl.IndexOf("S-1-16-12288", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        sddl.IndexOf("S-1-16-16384", StringComparison.OrdinalIgnoreCase) >= 0;
+
+                    bool hasAccessibleLabel =
+                        sddl.IndexOf(";ME)", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        sddl.IndexOf(";LW)", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        sddl.IndexOf("S-1-16-8192", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        sddl.IndexOf("S-1-16-4096", StringComparison.OrdinalIgnoreCase) >= 0;
+
+                    labelBlocksMedium = hasBlockingLabel || !hasAccessibleLabel;
+                }
+
+                if (!grantsExpectedUser && string.IsNullOrEmpty(diagnostic))
+                {
+                    diagnostic = "DACL efetiva do Mutex nao concede SYNCHRONIZE|MUTEX_MODIFY_STATE ao SID " + expectedUserSid.Value + ".";
+                }
+                else if (labelBlocksMedium && string.IsNullOrEmpty(diagnostic))
+                {
+                    diagnostic = "Mandatory Integrity Label do Mutex bloqueia processos Medium ou esta ausente (SDDL=" + (sddl ?? "") + ").";
+                }
+
+                return grantsExpectedUser && !hasUnauthorizedAccess && !labelBlocksMedium;
+            }
+            catch (Exception ex)
+            {
+                hasUnauthorizedAccess = true;
+                labelBlocksMedium = true;
+                diagnostic = "Falha ao analisar descritor binario do Mutex: " + ex.Message;
+                return false;
+            }
+        }
+
+        private static int MapMutexGenericRights(int accessMask)
+        {
+            const int GENERIC_ALL = unchecked((int)0x10000000);
+            const int GENERIC_EXECUTE = 0x20000000;
+            const int GENERIC_WRITE = 0x40000000;
+            const int GENERIC_READ = unchecked((int)0x80000000);
+
+            const int STANDARD_RIGHTS_READ = 0x00020000;
+            const int SYNCHRONIZE = 0x00100000;
+            const int MUTEX_MODIFY_STATE = 0x00000001;
+            const int MUTEX_ALL_ACCESS = 0x001F0001;
+
+            int mapped = accessMask & 0x0FFFFFFF;
+            if ((accessMask & GENERIC_ALL) != 0) mapped |= MUTEX_ALL_ACCESS;
+            if ((accessMask & GENERIC_READ) != 0) mapped |= (STANDARD_RIGHTS_READ | SYNCHRONIZE);
+            if ((accessMask & GENERIC_WRITE) != 0) mapped |= (STANDARD_RIGHTS_READ | MUTEX_MODIFY_STATE);
+            if ((accessMask & GENERIC_EXECUTE) != 0) mapped |= (STANDARD_RIGHTS_READ | SYNCHRONIZE);
+            return mapped;
+        }
+
+        private static bool IsAllowedAuxiliaryMutexSid(SecurityIdentifier sid, SecurityIdentifier localSystemSid)
+        {
+            if (sid == null) return false;
+            if (sid.Equals(localSystemSid)) return true;
+
+            // Permite apenas SIDs auxiliares de sessao/sandbox herdados pelo proprio kernel (Logon SID S-1-5-5-* e AppContainer S-1-15-2-*)
+            string s = sid.Value;
+            if (s.StartsWith("S-1-5-5-", StringComparison.OrdinalIgnoreCase)) return true;
+            if (s.StartsWith("S-1-15-2-", StringComparison.OrdinalIgnoreCase)) return true;
+            return false;
         }
 
         /// <summary>
