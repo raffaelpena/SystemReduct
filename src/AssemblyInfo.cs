@@ -1,4 +1,5 @@
 using System.Reflection;
+using System.Runtime.InteropServices;
 
 [assembly: AssemblyTitle("SystemReduct")]
 [assembly: AssemblyDescription("Otimizador e monitor de recursos do Windows (CPU, RAM, Disco, GPU e Rede) baseado em Win32/NT APIs")]
@@ -8,3 +9,4 @@ using System.Reflection;
 [assembly: AssemblyCopyright("Copyright (c) 2026 Rafael Pena")]
 [assembly: AssemblyVersion("1.0.0.0")]
 [assembly: AssemblyFileVersion("1.0.0.0")]
+[assembly: DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
