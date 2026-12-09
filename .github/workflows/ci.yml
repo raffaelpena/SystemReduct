@@ -28,6 +28,76 @@ jobs:
           if (-not (Test-Path $csc)) { throw "csc.exe nao encontrado em $csc" }
           & $csc /help | Select-Object -First 3
 
+      - name: Diagnose runner Windows integrity and token elevation (read-only)
+        shell: powershell
+        run: |
+          $diagCode = @'
+          using System;
+          using System.Runtime.InteropServices;
+          using System.Security.Principal;
+
+          public static class RunnerIntegrityDiag {
+              const uint TOKEN_QUERY = 0x0008;
+              const int TokenElevation = 20;
+              const int TokenIntegrityLevel = 25;
+
+              [DllImport("kernel32.dll")] static extern IntPtr GetCurrentProcess();
+              [DllImport("kernel32.dll", SetLastError = true)] static extern bool CloseHandle(IntPtr h);
+              [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)] static extern IntPtr LoadLibraryW(string lpFileName);
+              [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Ansi)] static extern IntPtr GetProcAddress(IntPtr hModule, string procName);
+              [DllImport("advapi32.dll", SetLastError = true)] static extern bool OpenProcessToken(IntPtr hProc, uint access, out IntPtr hTok);
+              [DllImport("advapi32.dll", SetLastError = true)] static extern bool GetTokenInformation(IntPtr hTok, int infoClass, IntPtr buf, uint len, out uint retLen);
+              [DllImport("advapi32.dll", SetLastError = true)] static extern IntPtr GetSidSubAuthorityCount(IntPtr pSid);
+              [DllImport("advapi32.dll", SetLastError = true)] static extern IntPtr GetSidSubAuthority(IntPtr pSid, uint nSubAuthority);
+
+              public static void Print() {
+                  using (WindowsIdentity id = WindowsIdentity.GetCurrent()) {
+                      WindowsPrincipal wp = new WindowsPrincipal(id);
+                      Console.WriteLine("Runner User         : " + id.Name);
+                      Console.WriteLine("Runner User SID     : " + (id.User != null ? id.User.Value : "(null)"));
+                      Console.WriteLine("IsInRole(Admin)     : " + wp.IsInRole(WindowsBuiltInRole.Administrator));
+                  }
+
+                  IntPtr hTok;
+                  if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, out hTok) && hTok != IntPtr.Zero) {
+                      try {
+                          uint retLen = 0;
+                          IntPtr elevBuf = Marshal.AllocHGlobal(4);
+                          try {
+                              if (GetTokenInformation(hTok, TokenElevation, elevBuf, 4, out retLen)) {
+                                  int isElev = Marshal.ReadInt32(elevBuf);
+                                  Console.WriteLine("TokenElevated       : " + (isElev != 0));
+                              }
+                          } finally { Marshal.FreeHGlobal(elevBuf); }
+
+                          uint needed = 0;
+                          GetTokenInformation(hTok, TokenIntegrityLevel, IntPtr.Zero, 0, out needed);
+                          if (needed > 0 && needed <= 65536) {
+                              IntPtr buf = Marshal.AllocHGlobal((int)needed);
+                              try {
+                                  if (GetTokenInformation(hTok, TokenIntegrityLevel, buf, needed, out needed)) {
+                                      IntPtr pSid = Marshal.ReadIntPtr(buf, 0);
+                                      byte count = Marshal.ReadByte(GetSidSubAuthorityCount(pSid));
+                                      uint rid = unchecked((uint)Marshal.ReadInt32(GetSidSubAuthority(pSid, (uint)(count - 1))));
+                                      string lvl = rid >= 0x4000 ? "System" : (rid >= 0x3000 ? "High" : (rid >= 0x2000 ? "Medium" : (rid >= 0x1000 ? "Low" : "Untrusted")));
+                                      Console.WriteLine("Integrity RID       : 0x" + rid.ToString("X"));
+                                      Console.WriteLine("Integrity Level     : " + lvl);
+                                  }
+                              } finally { Marshal.FreeHGlobal(buf); }
+                          }
+                      } finally { CloseHandle(hTok); }
+                  }
+
+                  IntPtr hAdv = LoadLibraryW("advapi32.dll");
+                  IntPtr hK32 = LoadLibraryW("kernel32.dll");
+                  Console.WriteLine("API CreateProcessWithTokenW : " + (hAdv != IntPtr.Zero && GetProcAddress(hAdv, "CreateProcessWithTokenW") != IntPtr.Zero));
+                  Console.WriteLine("API CreateMutexW            : " + (hK32 != IntPtr.Zero && GetProcAddress(hK32, "CreateMutexW") != IntPtr.Zero));
+              }
+          }
+          '@
+          Add-Type -TypeDefinition $diagCode
+          [RunnerIntegrityDiag]::Print()
+
       - name: Build Debug (x64, warnings as errors)
         shell: powershell
         run: powershell -ExecutionPolicy Bypass -File .\build.ps1 -Configuration Debug
