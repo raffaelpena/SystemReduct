@@ -2240,7 +2240,7 @@ namespace SystemReduct.UI
 
                     if (_currentTrayIconHandle != null)
                     {
-                        DestroyIcon(_currentTrayIconHandle.Handle);
+                        Kernel32Api.DestroyIcon(_currentTrayIconHandle.Handle);
                         _currentTrayIconHandle.Dispose();
                     }
                     _currentTrayIconHandle = newIcon;
@@ -2250,9 +2250,6 @@ namespace SystemReduct.UI
             {
             }
         }
-
-        [System.Runtime.InteropServices.DllImport("user32.dll")]
-        private static extern bool DestroyIcon(IntPtr handle);
 
         private void RestartAsAdministrator()
         {
@@ -2296,7 +2293,7 @@ namespace SystemReduct.UI
             }
             if (_currentTrayIconHandle != null)
             {
-                DestroyIcon(_currentTrayIconHandle.Handle);
+                Kernel32Api.DestroyIcon(_currentTrayIconHandle.Handle);
                 _currentTrayIconHandle.Dispose();
             }
         }

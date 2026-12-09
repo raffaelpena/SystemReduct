@@ -16,6 +16,13 @@ namespace SystemReduct.Services
         public int SkippedAccessDenied { get; set; }
     }
 
+    public interface IProcessIoPriorityOperations
+    {
+        bool TryInspectProcess(int pid, out ProcessIdentity identity, out string actualProcessName, out bool hasExited);
+        bool TrySetProcessIoPriority(int pid, ProcessIdentity expectedIdentity, int ioPriority, out int ntStatus);
+        int GetCurrentProcessId();
+    }
+
     /// <summary>
     /// Controle de Disco (prioridade de I/O via NtSetInformationProcess + limpeza segura de temporarios)
     /// e Rede (Flush DNS via dnsapi.dll).
@@ -29,59 +36,329 @@ namespace SystemReduct.Services
         private const int ErrorSharingViolation = 32;
         private const int ErrorLockViolation = 33;
         private const int ErrorDirNotEmpty = 145;
+        private const int AutoPruneThreshold = 32;
 
-        private readonly HashSet<int> _lowIoPids = new HashSet<int>();
+        private sealed class IoPidGate
+        {
+            public readonly object SyncRoot = new object();
+            public int RefCount;
+        }
+
+        private readonly IProcessIoPriorityOperations _ioOps;
+        private readonly object _lowIoSync = new object();
+        private readonly Dictionary<int, IoPidGate> _lowIoPidGates = new Dictionary<int, IoPidGate>();
+        private readonly Dictionary<int, ProcessIdentity> _lowIoEntries = new Dictionary<int, ProcessIdentity>();
+
+        private IoPidGate AcquireIoPidGate(int pid)
+        {
+            lock (_lowIoSync)
+            {
+                IoPidGate gate;
+                if (!_lowIoPidGates.TryGetValue(pid, out gate))
+                {
+                    gate = new IoPidGate();
+                    _lowIoPidGates[pid] = gate;
+                }
+                gate.RefCount++;
+                return gate;
+            }
+        }
+
+        private void ReleaseIoPidGate(int pid, IoPidGate gate)
+        {
+            if (gate == null) return;
+            lock (_lowIoSync)
+            {
+                if (gate.RefCount > 0)
+                {
+                    gate.RefCount--;
+                }
+                if (gate.RefCount == 0 && !_lowIoEntries.ContainsKey(pid))
+                {
+                    IoPidGate current;
+                    if (_lowIoPidGates.TryGetValue(pid, out current) && object.ReferenceEquals(current, gate))
+                    {
+                        _lowIoPidGates.Remove(pid);
+                    }
+                }
+            }
+        }
+
+        public DiskNetworkReducer()
+            : this(null)
+        {
+        }
+
+        public DiskNetworkReducer(IProcessIoPriorityOperations ioOperations)
+        {
+            _ioOps = ioOperations ?? new DefaultProcessIoPriorityOperations();
+        }
+
+        public int TrackedLowIoCount
+        {
+            get
+            {
+                lock (_lowIoSync) { return _lowIoEntries.Count; }
+            }
+        }
 
         public bool IsLowIoActive(int pid)
         {
-            lock (_lowIoPids) { return _lowIoPids.Contains(pid); }
+            ProcessIdentity saved;
+            lock (_lowIoSync)
+            {
+                if (!_lowIoEntries.TryGetValue(pid, out saved)) return false;
+            }
+
+            ProcessIdentity current;
+            string actualName;
+            bool hasExited;
+            if (!_ioOps.TryInspectProcess(pid, out current, out actualName, out hasExited) ||
+                hasExited ||
+                !current.IsValid ||
+                current != saved)
+            {
+                lock (_lowIoSync)
+                {
+                    ProcessIdentity check;
+                    if (_lowIoEntries.TryGetValue(pid, out check) && check == saved)
+                    {
+                        _lowIoEntries.Remove(pid);
+                        IoPidGate idleGate;
+                        if (_lowIoPidGates.TryGetValue(pid, out idleGate) && idleGate.RefCount == 0)
+                        {
+                            _lowIoPidGates.Remove(pid);
+                        }
+                    }
+                }
+                return false;
+            }
+
+            return true;
         }
 
         /// <summary>
-        /// Altera a prioridade de I/O de disco de um processo (ex: VeryLow evita que downloads/updates travem o SSD).
+        /// Remove registros de prioridade de I/O cujos processos encerraram ou tiveram o PID reutilizado,
+        /// serializado por PID para impedir remocao de registro recem-gravado em corrida concorrente.
+        /// </summary>
+        public int PruneDeadIoProcesses()
+        {
+            List<int> trackedPids;
+            lock (_lowIoSync)
+            {
+                trackedPids = new List<int>(_lowIoEntries.Keys);
+            }
+
+            int pruned = 0;
+            for (int i = 0; i < trackedPids.Count; i++)
+            {
+                int pid = trackedPids[i];
+                IoPidGate gate = AcquireIoPidGate(pid);
+                try
+                {
+                    lock (gate.SyncRoot)
+                    {
+                        ProcessIdentity saved;
+                        lock (_lowIoSync)
+                        {
+                            if (!_lowIoEntries.TryGetValue(pid, out saved)) continue;
+                        }
+
+                        ProcessIdentity current;
+                        string actualName;
+                        bool hasExited;
+                        bool sameLive = _ioOps.TryInspectProcess(pid, out current, out actualName, out hasExited) &&
+                                        !hasExited &&
+                                        current.IsValid &&
+                                        current == saved;
+
+                        if (!sameLive)
+                        {
+                            lock (_lowIoSync)
+                            {
+                                ProcessIdentity check;
+                                if (_lowIoEntries.TryGetValue(pid, out check) && check == saved)
+                                {
+                                    _lowIoEntries.Remove(pid);
+                                    pruned++;
+                                }
+                            }
+                        }
+                    }
+                }
+                finally
+                {
+                    ReleaseIoPidGate(pid, gate);
+                }
+            }
+
+            return pruned;
+        }
+
+        /// <summary>
+        /// Altera a prioridade de I/O de disco de um processo (ex: VeryLow evita que downloads/updates travem o SSD),
+        /// validando identidade PID + CreationTime sob gate per-PID para impedir aplicacao ou restauracao em PID reutilizado.
         /// </summary>
         public bool SetProcessIoPriority(int pid, string processName, int ioPriority)
         {
-            if (ProcessCatalog.IsProtectedSystemProcess(processName, pid))
+            if (pid == _ioOps.GetCurrentProcessId() || ProcessCatalog.IsProtectedSystemProcess(processName, pid))
             {
-                ApiLogger.Log("DISCO", "ProcessIoPriority(" + processName + ")", "Bloqueado (processo critico)", false);
+                ApiLogger.Log("DISCO", "ProcessIoPriority(" + processName + ")", "Bloqueado (processo critico ou proprio processo)", false);
                 return false;
             }
 
-            IntPtr hProc = Kernel32Api.OpenProcess(Kernel32Api.PROCESS_SET_INFORMATION, false, pid);
-            if (hProc == IntPtr.Zero)
-            {
-                ApiLogger.Log("DISCO", "NtSetInformationProcess(ProcessIoPriority, " + processName + ")", "Acesso negado", false);
-                return false;
-            }
+            bool shouldAutoPrune = false;
+            bool ok;
+            int status;
+            string actualName;
 
+            IoPidGate gate = AcquireIoPidGate(pid);
             try
             {
-                int prio = ioPriority;
-                int status = NtApi.NtSetInformationProcess(hProc, NtApi.ProcessIoPriority, ref prio, sizeof(int));
-                bool ok = NtApi.IsSuccess(status);
-
-                if (ok)
+                lock (gate.SyncRoot)
                 {
-                    lock (_lowIoPids)
+                    ProcessIdentity currentId;
+                    bool hasExited;
+                    bool alive = _ioOps.TryInspectProcess(pid, out currentId, out actualName, out hasExited) &&
+                                 !hasExited &&
+                                 currentId.IsValid;
+
+                    if (!alive)
                     {
-                        if (ioPriority <= NtApi.IoPriorityLow) _lowIoPids.Add(pid);
-                        else _lowIoPids.Remove(pid);
+                        lock (_lowIoSync) { _lowIoEntries.Remove(pid); }
+                        ApiLogger.Log("DISCO", "NtSetInformationProcess(ProcessIoPriority, " + processName + " #" + pid + ")", "Processo encerrado ou metadados inacessiveis", false);
+                        return false;
+                    }
+
+                    if (ProcessCatalog.IsProtectedSystemProcess(actualName, pid))
+                    {
+                        lock (_lowIoSync) { _lowIoEntries.Remove(pid); }
+                        ApiLogger.Log("DISCO", "ProcessIoPriority(" + actualName + ")", "Bloqueado (processo critico detectado por metadados reais)", false);
+                        return false;
+                    }
+
+                    // Ao restaurar prioridade para Normal/High, nunca atuar sobre outro processo que reutilizou o PID
+                    if (ioPriority > NtApi.IoPriorityLow)
+                    {
+                        bool pidReused = false;
+                        ProcessIdentity savedId = new ProcessIdentity(0, 0);
+                        lock (_lowIoSync)
+                        {
+                            if (_lowIoEntries.TryGetValue(pid, out savedId) && savedId != currentId)
+                            {
+                                _lowIoEntries.Remove(pid);
+                                pidReused = true;
+                            }
+                        }
+
+                        if (pidReused)
+                        {
+                            ApiLogger.Log(
+                                "DISCO",
+                                "NtSetInformationProcess(ProcessIoPriority=Normal, " + actualName + " #" + pid + ")",
+                                "Abortado: reutilizacao de PID detectada (esperado=" + savedId + ", atual=" + currentId + ")",
+                                false);
+                            return false;
+                        }
+                    }
+
+                    ok = _ioOps.TrySetProcessIoPriority(pid, currentId, ioPriority, out status);
+
+                    if (ok)
+                    {
+                        lock (_lowIoSync)
+                        {
+                            if (ioPriority <= NtApi.IoPriorityLow)
+                            {
+                                _lowIoEntries[pid] = currentId;
+                                shouldAutoPrune = _lowIoEntries.Count >= AutoPruneThreshold;
+                            }
+                            else
+                            {
+                                _lowIoEntries.Remove(pid);
+                            }
+                        }
                     }
                 }
-
-                string label = ioPriority == NtApi.IoPriorityVeryLow ? "VeryLow" :
-                               ioPriority == NtApi.IoPriorityLow ? "Low" : "Normal";
-                ApiLogger.Log(
-                    "DISCO",
-                    string.Format("NtSetInformationProcess(ProcessIoPriority={0}, {1} #{2})", label, processName, pid),
-                    NtApi.FormatNtStatus(status),
-                    ok);
-                return ok;
             }
             finally
             {
-                Kernel32Api.CloseHandle(hProc);
+                ReleaseIoPidGate(pid, gate);
+            }
+
+            if (shouldAutoPrune)
+            {
+                PruneDeadIoProcesses();
+            }
+
+            string label = ioPriority == NtApi.IoPriorityVeryLow ? "VeryLow" :
+                           ioPriority == NtApi.IoPriorityLow ? "Low" : "Normal";
+            ApiLogger.Log(
+                "DISCO",
+                string.Format("NtSetInformationProcess(ProcessIoPriority={0}, {1} #{2})", label, actualName, pid),
+                NtApi.FormatNtStatus(status),
+                ok);
+            return ok;
+        }
+
+        private sealed class DefaultProcessIoPriorityOperations : IProcessIoPriorityOperations
+        {
+            private static readonly int CachedCurrentPid;
+
+            static DefaultProcessIoPriorityOperations()
+            {
+                using (System.Diagnostics.Process self = System.Diagnostics.Process.GetCurrentProcess())
+                {
+                    CachedCurrentPid = self.Id;
+                }
+            }
+
+            public int GetCurrentProcessId()
+            {
+                return CachedCurrentPid;
+            }
+
+            public bool TryInspectProcess(int pid, out ProcessIdentity identity, out string actualProcessName, out bool hasExited)
+            {
+                return CpuReducer.TryInspectOsProcess(pid, out identity, out actualProcessName, out hasExited);
+            }
+
+            public bool TrySetProcessIoPriority(int pid, ProcessIdentity expectedIdentity, int ioPriority, out int ntStatus)
+            {
+                ntStatus = unchecked((int)0xC0000022); // STATUS_ACCESS_DENIED
+                if (pid <= 4 || pid == CachedCurrentPid)
+                {
+                    return false;
+                }
+
+                IntPtr hProc = Kernel32Api.OpenProcess(Kernel32Api.PROCESS_SET_INFORMATION, false, pid);
+                if (hProc == IntPtr.Zero)
+                {
+                    return false;
+                }
+
+                try
+                {
+                    ProcessIdentity actualId;
+                    string actualName;
+                    bool exited;
+                    if (!CpuReducer.TryInspectOsProcess(pid, out actualId, out actualName, out exited) ||
+                        exited ||
+                        actualId != expectedIdentity ||
+                        ProcessCatalog.IsProtectedSystemProcess(actualName, pid))
+                    {
+                        ntStatus = unchecked((int)0xC000000D); // STATUS_INVALID_PARAMETER
+                        return false;
+                    }
+
+                    int prio = ioPriority;
+                    ntStatus = NtApi.NtSetInformationProcess(hProc, NtApi.ProcessIoPriority, ref prio, sizeof(int));
+                    return NtApi.IsSuccess(ntStatus);
+                }
+                finally
+                {
+                    Kernel32Api.CloseHandle(hProc);
+                }
             }
         }
 

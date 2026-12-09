@@ -26,6 +26,7 @@ namespace SystemReduct.Native
         }
 
         [DllImport("powrprof.dll")]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         public static extern uint CallNtPowerInformation(
             int InformationLevel,
             IntPtr InputBuffer,
@@ -34,9 +35,11 @@ namespace SystemReduct.Native
             uint OutputBufferLength);
 
         [DllImport("powrprof.dll")]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         public static extern uint PowerGetActiveScheme(IntPtr UserRootPowerKey, out IntPtr ActivePolicyGuid);
 
         [DllImport("powrprof.dll")]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         public static extern uint PowerSetActiveScheme(IntPtr UserRootPowerKey, ref Guid SchemeGuid);
 
         public static Guid GetActivePowerScheme()

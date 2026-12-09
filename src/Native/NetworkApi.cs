@@ -8,6 +8,7 @@ namespace SystemReduct.Native
     public static class NetworkApi
     {
         [DllImport("dnsapi.dll", EntryPoint = "DnsFlushResolverCache")]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         public static extern bool DnsFlushResolverCache();
     }
 }

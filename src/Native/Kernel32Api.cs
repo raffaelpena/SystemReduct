@@ -402,6 +402,10 @@ namespace SystemReduct.Native
         [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out int lpdwProcessId);
 
+        [DllImport("user32.dll", SetLastError = true)]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+        public static extern bool DestroyIcon(IntPtr handle);
+
         /// <summary>
         /// Le Owner e DACL diretamente de um handle de arquivo/diretorio ja aberto (via GetSecurityInfo),
         /// eliminando re-resolucao de caminho textual (TOCTOU). Requer READ_CONTROL no handle.

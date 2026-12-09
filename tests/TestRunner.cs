@@ -164,6 +164,7 @@ namespace SystemReduct.Tests
             TestRegistry registry = new TestRegistry();
             ConfigServiceTests.Register(registry);
             ProcessProtectionTests.Register(registry);
+            CpuMemoryHardeningTests.Register(registry);
             RuleEngineTests.Register(registry);
             DiskCleanupSecurityTests.Register(registry);
             StartupServiceSecurityTests.Register(registry);

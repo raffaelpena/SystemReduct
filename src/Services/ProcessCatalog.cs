@@ -69,17 +69,57 @@ namespace SystemReduct.Services
 
         private static readonly HashSet<string> ProtectedNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
         {
+            // Nucleo do kernel, sessao e subsistema critico do Windows 10/11
             "System", "Idle", "Registry", "Memory Compression",
+            "Secure System", "LsaIso", "vmmem", "vmmemWSL",
             "smss", "csrss", "wininit", "winlogon", "services",
             "lsass", "svchost", "dwm", "audiodg", "fontdrvhost",
-            "sihost", "taskhostw", "explorer", "SystemReduct"
+            "sihost", "taskhostw", "explorer", "ctfmon", "conhost",
+            "WmiPrvSE", "spoolsv", "dllhost", "dasHost",
+            "StartMenuExperienceHost", "ShellExperienceHost",
+            "TextInputHost", "SearchHost", "RuntimeBroker",
+            "ApplicationFrameHost", "UserOOBEBroker",
+
+            // Windows Defender / Seguranca do Windows
+            "MsMpEng", "NisSrv", "SecurityHealthService",
+            "SecurityHealthSystray", "MpDefenderCoreService",
+            "MsSense", "SenseIR", "SenseCncProxy", "SgrmBroker",
+            "smartscreen",
+
+            // Servicos de Anti-Cheat (evita falsos positivos e desconexoes)
+            "EasyAntiCheat", "EasyAntiCheat_EOS",
+            "BEService", "BEDaisy",
+            "vgc", "vgtray",
+            "FACEITClient", "FACEITService",
+            "PnkBstrA", "PnkBstrB",
+
+            // Autoprotecao
+            "SystemReduct"
         };
 
         public static bool IsProtectedSystemProcess(string name, int pid)
         {
             if (pid <= 4) return true;
             if (string.IsNullOrEmpty(name)) return true;
-            return ProtectedNames.Contains(name);
+
+            string trimmed = name.Trim();
+            if (trimmed.Length == 0) return true;
+
+            int sepIdx = trimmed.LastIndexOfAny(new char[] { '\\', '/' });
+            if (sepIdx >= 0)
+            {
+                if (sepIdx == trimmed.Length - 1) return true;
+                trimmed = trimmed.Substring(sepIdx + 1).Trim();
+                if (trimmed.Length == 0) return true;
+            }
+
+            if (trimmed.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+            {
+                trimmed = trimmed.Substring(0, trimmed.Length - 4).Trim();
+                if (trimmed.Length == 0) return true;
+            }
+
+            return ProtectedNames.Contains(trimmed);
         }
 
         public List<ProcessItem> Capture(CpuReducer cpuReducer, DiskNetworkReducer diskReducer, RuleEngine ruleEngine)

@@ -28,9 +28,11 @@ namespace SystemReduct.Native
         public const int ID_TOGGLE_ECO_MODE = 9003;
 
         [DllImport("user32.dll", SetLastError = true)]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         public static extern bool RegisterHotKey(IntPtr hWnd, int id, uint fsModifiers, uint vk);
 
         [DllImport("user32.dll", SetLastError = true)]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         public static extern bool UnregisterHotKey(IntPtr hWnd, int id);
     }
 }
