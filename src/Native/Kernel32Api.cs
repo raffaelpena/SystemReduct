@@ -2,6 +2,7 @@ using System;
 using System.Runtime.InteropServices;
 using System.Security.AccessControl;
 using System.Text;
+using Microsoft.Win32.SafeHandles;
 
 namespace SystemReduct.Native
 {
@@ -23,6 +24,12 @@ namespace SystemReduct.Native
         public const uint TOKEN_ADJUST_PRIVILEGES = 0x0020;
         public const uint TOKEN_QUERY = 0x0008;
         public const uint SE_PRIVILEGE_ENABLED = 0x00000002;
+        public const int TokenIntegrityLevel = 25;
+        public const uint SECURITY_MANDATORY_LOW_RID = 0x00001000;
+        public const uint SECURITY_MANDATORY_MEDIUM_RID = 0x00002000;
+        public const uint SECURITY_MANDATORY_HIGH_RID = 0x00003000;
+        public const uint SECURITY_MANDATORY_SYSTEM_RID = 0x00004000;
+        public const int ERROR_ALREADY_EXISTS = 183;
 
         // Access flags para OpenProcess
         public const uint PROCESS_SET_INFORMATION = 0x0200;
@@ -56,8 +63,10 @@ namespace SystemReduct.Native
         public const uint FILE_LIST_DIRECTORY = 0x00000001;
         public const uint FILE_READ_ATTRIBUTES = 0x00000080;
         public const int SE_FILE_OBJECT = 1;
+        public const int SE_KERNEL_OBJECT = 6;
         public const uint OWNER_SECURITY_INFORMATION = 0x00000001;
         public const uint DACL_SECURITY_INFORMATION = 0x00000004;
+        public const uint LABEL_SECURITY_INFORMATION = 0x00000010;
         public const uint FILE_SHARE_READ = 0x00000001;
         public const uint FILE_SHARE_WRITE = 0x00000002;
         public const uint FILE_SHARE_DELETE = 0x00000004;
@@ -176,6 +185,15 @@ namespace SystemReduct.Native
             public byte DeleteFile;
         }
 
+        [StructLayout(LayoutKind.Sequential)]
+        public struct SECURITY_ATTRIBUTES
+        {
+            public int nLength;
+            public IntPtr lpSecurityDescriptor;
+            [MarshalAs(UnmanagedType.Bool)]
+            public bool bInheritHandle;
+        }
+
         [DllImport("kernel32.dll", SetLastError = true)]
         [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         public static extern IntPtr GetCurrentProcess();
@@ -187,6 +205,13 @@ namespace SystemReduct.Native
         [DllImport("kernel32.dll", SetLastError = true)]
         [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         public static extern bool CloseHandle(IntPtr hObject);
+
+        [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode, ExactSpelling = true)]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+        public static extern IntPtr CreateMutexW(
+            ref SECURITY_ATTRIBUTES lpMutexAttributes,
+            [MarshalAs(UnmanagedType.Bool)] bool bInitialOwner,
+            string lpName);
 
         [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode, ExactSpelling = true)]
         [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
@@ -239,7 +264,60 @@ namespace SystemReduct.Native
 
         [DllImport("advapi32.dll", SetLastError = true)]
         [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+        public static extern uint SetSecurityInfo(
+            IntPtr handle,
+            int objectType,
+            uint securityInfo,
+            IntPtr sidOwner,
+            IntPtr sidGroup,
+            IntPtr dacl,
+            IntPtr sacl);
+
+        [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode, ExactSpelling = true)]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+        public static extern bool ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            string stringSecurityDescriptor,
+            uint stringSDRevision,
+            out IntPtr securityDescriptor,
+            out uint securityDescriptorSize);
+
+        [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode, ExactSpelling = true)]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+        public static extern bool ConvertSecurityDescriptorToStringSecurityDescriptorW(
+            IntPtr securityDescriptor,
+            uint requestedStringSDRevision,
+            uint securityInformation,
+            out IntPtr stringSecurityDescriptor,
+            out uint stringSecurityDescriptorLen);
+
+        [DllImport("advapi32.dll", SetLastError = true)]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+        public static extern bool GetSecurityDescriptorSacl(
+            IntPtr pSecurityDescriptor,
+            out bool lpbSaclPresent,
+            out IntPtr pSacl,
+            out bool lpbSaclDefaulted);
+
+        [DllImport("advapi32.dll", SetLastError = true)]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         public static extern bool OpenProcessToken(IntPtr ProcessHandle, uint DesiredAccess, out IntPtr TokenHandle);
+
+        [DllImport("advapi32.dll", SetLastError = true)]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+        public static extern bool GetTokenInformation(
+            IntPtr TokenHandle,
+            int TokenInformationClass,
+            IntPtr TokenInformation,
+            uint TokenInformationLength,
+            out uint ReturnLength);
+
+        [DllImport("advapi32.dll", SetLastError = true)]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+        public static extern IntPtr GetSidSubAuthorityCount(IntPtr pSid);
+
+        [DllImport("advapi32.dll", SetLastError = true)]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+        public static extern IntPtr GetSidSubAuthority(IntPtr pSid, uint nSubAuthority);
 
         [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
         [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
@@ -389,6 +467,251 @@ namespace SystemReduct.Native
             {
                 win32Error = 1338;
                 return false;
+            }
+            finally
+            {
+                LocalFree(pSd);
+            }
+        }
+
+        /// <summary>
+        /// Aplica Mandatory Integrity Label Medium com NO_WRITE_UP (S:(ML;;NW;;;ME)) a um objeto kernel
+        /// (como um Mutex nomeado) usando LABEL_SECURITY_INFORMATION (nao requer SeSecurityPrivilege),
+        /// permitindo compartilhamento entre processos elevados (High) e padrao (Medium) do mesmo usuario.
+        /// </summary>
+        public static bool TryApplyMediumIntegrityLabelToKernelObject(IntPtr handle, out int win32Error)
+        {
+            win32Error = 0;
+            if (handle == IntPtr.Zero || handle == INVALID_HANDLE_VALUE)
+            {
+                win32Error = 6; // ERROR_INVALID_HANDLE
+                return false;
+            }
+
+            IntPtr pSd = IntPtr.Zero;
+            uint sdSize;
+            if (!ConvertStringSecurityDescriptorToSecurityDescriptorW("S:(ML;;NW;;;ME)", 1, out pSd, out sdSize) || pSd == IntPtr.Zero)
+            {
+                win32Error = Marshal.GetLastWin32Error();
+                return false;
+            }
+
+            try
+            {
+                bool saclPresent;
+                IntPtr pSacl;
+                bool saclDefaulted;
+                if (!GetSecurityDescriptorSacl(pSd, out saclPresent, out pSacl, out saclDefaulted) || !saclPresent || pSacl == IntPtr.Zero)
+                {
+                    win32Error = 1338; // ERROR_INVALID_SECURITY_DESCR
+                    return false;
+                }
+
+                uint rc = SetSecurityInfo(
+                    handle,
+                    SE_KERNEL_OBJECT,
+                    LABEL_SECURITY_INFORMATION,
+                    IntPtr.Zero,
+                    IntPtr.Zero,
+                    IntPtr.Zero,
+                    pSacl);
+
+                win32Error = unchecked((int)rc);
+                return rc == 0;
+            }
+            finally
+            {
+                LocalFree(pSd);
+            }
+        }
+
+        /// <summary>
+        /// Consulta diretamente no kernel o SDDL de DACL e Mandatory Integrity Label de um objeto kernel
+        /// (ex.: Mutex nomeado) para confirmar as permissoes efetivamente aplicadas.
+        /// </summary>
+        public static bool TryGetKernelObjectSddl(IntPtr handle, out string sddl, out int win32Error)
+        {
+            sddl = null;
+            win32Error = 0;
+            if (handle == IntPtr.Zero || handle == INVALID_HANDLE_VALUE)
+            {
+                win32Error = 6; // ERROR_INVALID_HANDLE
+                return false;
+            }
+
+            IntPtr sidOwner;
+            IntPtr sidGroup;
+            IntPtr dacl;
+            IntPtr sacl;
+            IntPtr pSd = IntPtr.Zero;
+
+            uint secInfo = DACL_SECURITY_INFORMATION | LABEL_SECURITY_INFORMATION;
+            uint rc = GetSecurityInfo(
+                handle,
+                SE_KERNEL_OBJECT,
+                secInfo,
+                out sidOwner,
+                out sidGroup,
+                out dacl,
+                out sacl,
+                out pSd);
+
+            if (rc != 0 || pSd == IntPtr.Zero)
+            {
+                win32Error = unchecked((int)rc);
+                if (pSd != IntPtr.Zero) LocalFree(pSd);
+                return false;
+            }
+
+            try
+            {
+                IntPtr pStr = IntPtr.Zero;
+                uint strLen;
+                if (!ConvertSecurityDescriptorToStringSecurityDescriptorW(pSd, 1, secInfo, out pStr, out strLen) || pStr == IntPtr.Zero)
+                {
+                    win32Error = Marshal.GetLastWin32Error();
+                    return false;
+                }
+
+                try
+                {
+                    sddl = Marshal.PtrToStringUni(pStr);
+                    return !string.IsNullOrEmpty(sddl);
+                }
+                finally
+                {
+                    LocalFree(pStr);
+                }
+            }
+            finally
+            {
+                LocalFree(pSd);
+            }
+        }
+
+        /// <summary>
+        /// Consulta o nivel real de Mandatory Integrity do processo atual diretamente no token do Windows
+        /// (Low=0x1000, Medium=0x2000, High=0x3000, System=0x4000), sem depender de strings localizadas.
+        /// </summary>
+        public static bool TryGetCurrentProcessIntegrityLevel(out uint integrityRid, out string levelName)
+        {
+            integrityRid = 0;
+            levelName = "Unknown";
+
+            IntPtr hToken = IntPtr.Zero;
+            if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, out hToken) || hToken == IntPtr.Zero)
+            {
+                return false;
+            }
+
+            try
+            {
+                uint needed = 0;
+                GetTokenInformation(hToken, TokenIntegrityLevel, IntPtr.Zero, 0, out needed);
+                if (needed == 0 || needed > 65536)
+                {
+                    return false;
+                }
+
+                IntPtr buf = Marshal.AllocHGlobal((int)needed);
+                try
+                {
+                    if (!GetTokenInformation(hToken, TokenIntegrityLevel, buf, needed, out needed))
+                    {
+                        return false;
+                    }
+
+                    IntPtr pSid = Marshal.ReadIntPtr(buf, 0);
+                    if (pSid == IntPtr.Zero) return false;
+
+                    IntPtr pCount = GetSidSubAuthorityCount(pSid);
+                    if (pCount == IntPtr.Zero) return false;
+
+                    byte count = Marshal.ReadByte(pCount);
+                    if (count == 0) return false;
+
+                    IntPtr pRid = GetSidSubAuthority(pSid, (uint)(count - 1));
+                    if (pRid == IntPtr.Zero) return false;
+
+                    integrityRid = unchecked((uint)Marshal.ReadInt32(pRid));
+                    if (integrityRid >= SECURITY_MANDATORY_SYSTEM_RID) levelName = "System";
+                    else if (integrityRid >= SECURITY_MANDATORY_HIGH_RID) levelName = "High";
+                    else if (integrityRid >= SECURITY_MANDATORY_MEDIUM_RID) levelName = "Medium";
+                    else if (integrityRid >= SECURITY_MANDATORY_LOW_RID) levelName = "Low";
+                    else levelName = "Untrusted";
+                    return true;
+                }
+                finally
+                {
+                    Marshal.FreeHGlobal(buf);
+                }
+            }
+            finally
+            {
+                CloseHandle(hToken);
+            }
+        }
+
+        /// <summary>
+        /// AUD3.4-LOW-01: Cria atomicamente um Mutex nomeado via CreateMutexW com SECURITY_ATTRIBUTES
+        /// contendo DACL exclusiva do usuario atual (FullControl) e Mandatory Integrity Label Medium
+        /// (S:(ML;;NW;;;ME)) em processos Medium/High (ou Low em sandbox Low Integrity), eliminando a
+        /// janela de corrida entre criacao do objeto e aplicacao posterior do label.
+        /// </summary>
+        public static bool TryCreateCrossProcessMutexAtomic(
+            string mutexName,
+            string userSid,
+            out SafeWaitHandle handle,
+            out bool createdNew,
+            out int win32Error)
+        {
+            handle = null;
+            createdNew = false;
+            win32Error = 0;
+
+            if (string.IsNullOrEmpty(mutexName) || string.IsNullOrEmpty(userSid))
+            {
+                win32Error = 87; // ERROR_INVALID_PARAMETER
+                return false;
+            }
+
+            uint currentRid;
+            string currentLevel;
+            bool gotIntegrity = TryGetCurrentProcessIntegrityLevel(out currentRid, out currentLevel);
+            // Em processos Low Integrity (ex.: sandbox AppContainer), o kernel nao permite criar
+            // objeto com label superior (ME); usa LW apenas quando comprovadamente abaixo de Medium.
+            string targetLabel = (gotIntegrity && currentRid < SECURITY_MANDATORY_MEDIUM_RID) ? "LW" : "ME";
+            string sddl = "D:(A;;FA;;;" + userSid + ")S:(ML;;NW;;;" + targetLabel + ")";
+
+            IntPtr pSd = IntPtr.Zero;
+            uint sdSize;
+            if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, 1, out pSd, out sdSize) || pSd == IntPtr.Zero)
+            {
+                win32Error = Marshal.GetLastWin32Error();
+                if (pSd != IntPtr.Zero) LocalFree(pSd);
+                return false;
+            }
+
+            try
+            {
+                SECURITY_ATTRIBUTES sa = new SECURITY_ATTRIBUTES();
+                sa.nLength = Marshal.SizeOf(typeof(SECURITY_ATTRIBUTES));
+                sa.lpSecurityDescriptor = pSd;
+                sa.bInheritHandle = false;
+
+                IntPtr hMutex = CreateMutexW(ref sa, false, mutexName);
+                int lastErr = Marshal.GetLastWin32Error();
+
+                if (hMutex == IntPtr.Zero || hMutex == INVALID_HANDLE_VALUE)
+                {
+                    win32Error = lastErr;
+                    return false;
+                }
+
+                handle = new SafeWaitHandle(hMutex, true);
+                createdNew = (lastErr != ERROR_ALREADY_EXISTS);
+                win32Error = 0;
+                return true;
             }
             finally
             {
