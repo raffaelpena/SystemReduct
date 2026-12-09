@@ -1,5 +1,7 @@
 using System;
 using System.Runtime.InteropServices;
+using System.Security.AccessControl;
+using System.Text;
 
 namespace SystemReduct.Native
 {
@@ -45,6 +47,27 @@ namespace SystemReduct.Native
         public const uint NORMAL_PRIORITY_CLASS = 0x00000020;
         public const uint ABOVE_NORMAL_PRIORITY_CLASS = 0x00008000;
         public const uint HIGH_PRIORITY_CLASS = 0x00000080;
+
+        // Constantes seguras de manipulacao de arquivos/handles (protecao contra ReparsePoint/TOCTOU)
+        public static readonly IntPtr INVALID_HANDLE_VALUE = new IntPtr(-1);
+        public const uint GENERIC_READ = 0x80000000;
+        public const uint DELETE_ACCESS = 0x00010000;
+        public const uint READ_CONTROL = 0x00020000;
+        public const uint FILE_LIST_DIRECTORY = 0x00000001;
+        public const uint FILE_READ_ATTRIBUTES = 0x00000080;
+        public const int SE_FILE_OBJECT = 1;
+        public const uint OWNER_SECURITY_INFORMATION = 0x00000001;
+        public const uint DACL_SECURITY_INFORMATION = 0x00000004;
+        public const uint FILE_SHARE_READ = 0x00000001;
+        public const uint FILE_SHARE_WRITE = 0x00000002;
+        public const uint FILE_SHARE_DELETE = 0x00000004;
+        public const uint OPEN_EXISTING = 3;
+        public const uint FILE_ATTRIBUTE_DIRECTORY = 0x00000010;
+        public const uint FILE_ATTRIBUTE_REPARSE_POINT = 0x00000400;
+        public const uint FILE_FLAG_BACKUP_SEMANTICS = 0x02000000;
+        public const uint FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000;
+        public const uint FILE_NAME_NORMALIZED = 0x0;
+        public const int FileDispositionInfo = 4;
 
         [StructLayout(LayoutKind.Sequential)]
         public struct LUID
@@ -132,22 +155,98 @@ namespace SystemReduct.Native
             public uint ThreadCount;
         }
 
+        [StructLayout(LayoutKind.Sequential)]
+        public struct BY_HANDLE_FILE_INFORMATION
+        {
+            public uint FileAttributes;
+            public FILETIME CreationTime;
+            public FILETIME LastAccessTime;
+            public FILETIME LastWriteTime;
+            public uint VolumeSerialNumber;
+            public uint FileSizeHigh;
+            public uint FileSizeLow;
+            public uint NumberOfLinks;
+            public uint FileIndexHigh;
+            public uint FileIndexLow;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct FILE_DISPOSITION_INFO
+        {
+            public byte DeleteFile;
+        }
+
         [DllImport("kernel32.dll", SetLastError = true)]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         public static extern IntPtr GetCurrentProcess();
 
         [DllImport("kernel32.dll", SetLastError = true)]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         public static extern IntPtr OpenProcess(uint dwDesiredAccess, bool bInheritHandle, int dwProcessId);
 
         [DllImport("kernel32.dll", SetLastError = true)]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         public static extern bool CloseHandle(IntPtr hObject);
 
+        [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode, ExactSpelling = true)]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+        public static extern IntPtr CreateFileW(
+            string lpFileName,
+            uint dwDesiredAccess,
+            uint dwShareMode,
+            IntPtr lpSecurityAttributes,
+            uint dwCreationDisposition,
+            uint dwFlagsAndAttributes,
+            IntPtr hTemplateFile);
+
+        [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode, ExactSpelling = true)]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+        public static extern uint GetFinalPathNameByHandleW(
+            IntPtr hFile,
+            StringBuilder lpszFilePath,
+            uint cchFilePath,
+            uint dwFlags);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+        public static extern bool GetFileInformationByHandle(
+            IntPtr hFile,
+            out BY_HANDLE_FILE_INFORMATION lpFileInformation);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+        public static extern bool SetFileInformationByHandle(
+            IntPtr hFile,
+            int FileInformationClass,
+            ref FILE_DISPOSITION_INFO lpFileInformation,
+            uint dwBufferSize);
+
         [DllImport("advapi32.dll", SetLastError = true)]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+        public static extern uint GetSecurityInfo(
+            IntPtr handle,
+            int objectType,
+            uint securityInfo,
+            out IntPtr sidOwner,
+            out IntPtr sidGroup,
+            out IntPtr dacl,
+            out IntPtr sacl,
+            out IntPtr securityDescriptor);
+
+        [DllImport("advapi32.dll", SetLastError = true)]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+        public static extern uint GetSecurityDescriptorLength(IntPtr pSecurityDescriptor);
+
+        [DllImport("advapi32.dll", SetLastError = true)]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         public static extern bool OpenProcessToken(IntPtr ProcessHandle, uint DesiredAccess, out IntPtr TokenHandle);
 
         [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         public static extern bool LookupPrivilegeValue(string lpSystemName, string lpName, out LUID lpLuid);
 
         [DllImport("advapi32.dll", SetLastError = true)]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         public static extern bool AdjustTokenPrivileges(
             IntPtr TokenHandle,
             bool DisableAllPrivileges,
@@ -157,21 +256,27 @@ namespace SystemReduct.Native
             IntPtr ReturnLength);
 
         [DllImport("kernel32.dll", SetLastError = true)]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         public static extern bool GlobalMemoryStatusEx(ref MEMORYSTATUSEX lpBuffer);
 
         [DllImport("kernel32.dll", SetLastError = true)]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         public static extern bool GetSystemTimes(out FILETIME lpIdleTime, out FILETIME lpKernelTime, out FILETIME lpUserTime);
 
         [DllImport("psapi.dll", SetLastError = true)]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         public static extern bool EmptyWorkingSet(IntPtr hProcess);
 
         [DllImport("psapi.dll", SetLastError = true)]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         public static extern bool GetPerformanceInfo(out PERFORMANCE_INFORMATION pPerformanceInformation, uint cb);
 
         [DllImport("kernel32.dll", SetLastError = true)]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         public static extern bool GetProcessIoCounters(IntPtr hProcess, out IO_COUNTERS lpIoCounters);
 
         [DllImport("kernel32.dll", SetLastError = true)]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         public static extern bool SetProcessWorkingSetSizeEx(
             IntPtr hProcess,
             IntPtr dwMinimumWorkingSetSize,
@@ -179,9 +284,11 @@ namespace SystemReduct.Native
             uint Flags);
 
         [DllImport("kernel32.dll", SetLastError = true)]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         public static extern bool SetPriorityClass(IntPtr hProcess, uint dwPriorityClass);
 
         [DllImport("kernel32.dll", SetLastError = true)]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         public static extern bool SetProcessInformation(
             IntPtr hProcess,
             int ProcessInformationClass,
@@ -189,12 +296,15 @@ namespace SystemReduct.Native
             int ProcessInformationSize);
 
         [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         public static extern IntPtr CreateJobObject(IntPtr lpJobAttributes, string lpName);
 
         [DllImport("kernel32.dll", SetLastError = true)]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         public static extern bool AssignProcessToJobObject(IntPtr hJob, IntPtr hProcess);
 
         [DllImport("kernel32.dll", SetLastError = true)]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         public static extern bool SetInformationJobObject(
             IntPtr hJob,
             int JobObjectInfoClass,
@@ -202,13 +312,111 @@ namespace SystemReduct.Native
             uint cbJobObjectInfoLength);
 
         [DllImport("kernel32.dll", SetLastError = true)]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         public static extern IntPtr LocalFree(IntPtr hMem);
 
         [DllImport("user32.dll")]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         public static extern IntPtr GetForegroundWindow();
 
         [DllImport("user32.dll")]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out int lpdwProcessId);
+
+        /// <summary>
+        /// Le Owner e DACL diretamente de um handle de arquivo/diretorio ja aberto (via GetSecurityInfo),
+        /// eliminando re-resolucao de caminho textual (TOCTOU). Requer READ_CONTROL no handle.
+        /// </summary>
+        public static bool TryGetSecurityDescriptorFromHandle(
+            IntPtr handle,
+            bool isDirectory,
+            out FileSystemSecurity security,
+            out int win32Error)
+        {
+            security = null;
+            win32Error = 0;
+
+            if (handle == IntPtr.Zero || handle == INVALID_HANDLE_VALUE)
+            {
+                win32Error = 6; // ERROR_INVALID_HANDLE
+                return false;
+            }
+
+            IntPtr sidOwner;
+            IntPtr sidGroup;
+            IntPtr dacl;
+            IntPtr sacl;
+            IntPtr pSd = IntPtr.Zero;
+
+            uint rc = GetSecurityInfo(
+                handle,
+                SE_FILE_OBJECT,
+                OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                out sidOwner,
+                out sidGroup,
+                out dacl,
+                out sacl,
+                out pSd);
+
+            if (rc != 0 || pSd == IntPtr.Zero)
+            {
+                win32Error = unchecked((int)rc);
+                if (pSd != IntPtr.Zero) LocalFree(pSd);
+                return false;
+            }
+
+            try
+            {
+                uint sdLen = GetSecurityDescriptorLength(pSd);
+                if (sdLen == 0 || sdLen > 1024 * 1024)
+                {
+                    win32Error = 1338; // ERROR_INVALID_SECURITY_DESCR
+                    return false;
+                }
+
+                byte[] sdBytes = new byte[sdLen];
+                Marshal.Copy(pSd, sdBytes, 0, (int)sdLen);
+
+                FileSystemSecurity result = isDirectory
+                    ? (FileSystemSecurity)new DirectorySecurity()
+                    : (FileSystemSecurity)new FileSecurity();
+
+                result.SetSecurityDescriptorBinaryForm(sdBytes, AccessControlSections.Owner | AccessControlSections.Access);
+                security = result;
+                return true;
+            }
+            catch
+            {
+                win32Error = 1338;
+                return false;
+            }
+            finally
+            {
+                LocalFree(pSd);
+            }
+        }
+
+        /// <summary>
+        /// Resolve o caminho canonico final de um handle aberto diretamente pelo kernel do Windows.
+        /// Retorna null em caso de erro.
+        /// </summary>
+        public static string GetFinalPathFromHandle(IntPtr handle)
+        {
+            if (handle == IntPtr.Zero || handle == INVALID_HANDLE_VALUE) return null;
+
+            StringBuilder sb = new StringBuilder(512);
+            uint len = GetFinalPathNameByHandleW(handle, sb, (uint)sb.Capacity, FILE_NAME_NORMALIZED);
+            if (len == 0 || len > 32768) return null;
+
+            if (len >= (uint)sb.Capacity)
+            {
+                sb = new StringBuilder((int)len + 1);
+                len = GetFinalPathNameByHandleW(handle, sb, (uint)sb.Capacity, FILE_NAME_NORMALIZED);
+                if (len == 0 || len >= (uint)sb.Capacity) return null;
+            }
+
+            return sb.ToString();
+        }
 
         public static bool EnablePrivilege(string privilegeName, out int lastError)
         {

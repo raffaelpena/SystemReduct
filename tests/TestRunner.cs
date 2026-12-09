@@ -16,6 +16,11 @@ namespace SystemReduct.Tests
         public AssertionException(string message) : base(message) { }
     }
 
+    public class TestSkippedException : Exception
+    {
+        public TestSkippedException(string reason) : base(reason) { }
+    }
+
     public static class Assert
     {
         public static void True(bool condition, string message)
@@ -160,12 +165,15 @@ namespace SystemReduct.Tests
             ConfigServiceTests.Register(registry);
             ProcessProtectionTests.Register(registry);
             RuleEngineTests.Register(registry);
+            DiskCleanupSecurityTests.Register(registry);
+            StartupServiceSecurityTests.Register(registry);
             ThemeCultureTests.Register(registry);
             StaticAnalysisTests.Register(registry, exePath);
 
             int passedBehavior = 0;
             int passedCharacterization = 0;
             int passedRegression = 0;
+            int skippedEnv = 0;
             int skippedPending = 0;
             int failed = 0;
 
@@ -203,6 +211,12 @@ namespace SystemReduct.Tests
 
                     Console.WriteLine(string.Format("[PASS] [{0}] {1} ({2} ms)", kindTag, fullName, sw.ElapsedMilliseconds));
                 }
+                catch (TestSkippedException skipEx)
+                {
+                    sw.Stop();
+                    skippedEnv++;
+                    Console.WriteLine(string.Format("[SKIP] [{0}] {1} -- {2}", kindTag, fullName, skipEx.Message));
+                }
                 catch (Exception ex)
                 {
                     sw.Stop();
@@ -215,8 +229,8 @@ namespace SystemReduct.Tests
             totalSw.Stop();
             Console.WriteLine("----------------------------------------------------------------------");
             Console.WriteLine(string.Format(
-                "Resumo ({0} ms): PASS Behavior={1} | PASS Characterization={2} | PASS Regression={3} | SKIP Pending={4} | FAIL={5}",
-                totalSw.ElapsedMilliseconds, passedBehavior, passedCharacterization, passedRegression, skippedPending, failed));
+                "Resumo ({0} ms): PASS Behavior={1} | PASS Characterization={2} | PASS Regression={3} | SKIP Env={4} | SKIP Pending={5} | FAIL={6}",
+                totalSw.ElapsedMilliseconds, passedBehavior, passedCharacterization, passedRegression, skippedEnv, skippedPending, failed));
             Console.WriteLine("----------------------------------------------------------------------");
 
             return failed == 0 ? 0 : 1;

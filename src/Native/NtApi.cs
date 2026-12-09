@@ -84,6 +84,7 @@ namespace SystemReduct.Native
         }
 
         [DllImport("ntdll.dll")]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         public static extern int NtQuerySystemInformation(
             int SystemInformationClass,
             IntPtr SystemInformation,
@@ -91,12 +92,14 @@ namespace SystemReduct.Native
             out int ReturnLength);
 
         [DllImport("ntdll.dll")]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         public static extern int NtSetSystemInformation(
             int SystemInformationClass,
             IntPtr SystemInformation,
             int SystemInformationLength);
 
         [DllImport("ntdll.dll")]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         public static extern int NtSetInformationProcess(
             IntPtr ProcessHandle,
             int ProcessInformationClass,
@@ -104,6 +107,7 @@ namespace SystemReduct.Native
             int ProcessInformationLength);
 
         [DllImport("ntdll.dll")]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         public static extern int NtQueryInformationProcess(
             IntPtr ProcessHandle,
             int ProcessInformationClass,
