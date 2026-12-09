@@ -1849,34 +1849,31 @@ namespace SystemReduct.Tests
                     try
                     {
                         string medScript1 =
-                            "try { " +
-                            "[System.Reflection.Assembly]::LoadFrom('" + exePath.Replace("'", "''") + "') | Out-Null; " +
-                            "$rid = [uint32]0; $lvl = ''; " +
-                            "$null = [SystemReduct.Native.Kernel32Api]::TryGetCurrentProcessIntegrityLevel([ref]$rid, [ref]$lvl); " +
-                            "[IO.File]::WriteAllText('" + ridFile1.Replace("'", "''") + "', ('0x' + $rid.ToString('X') + ':' + $lvl)); " +
-                            "if ($rid -ne 0x2000) { throw ('Filho nao executou em Medium Integrity: ' + $rid.ToString('X')) } " +
-                            "$s = New-Object SystemReduct.Services.ConfigService('" + dir1.Replace("'", "''") + "', $null, 250); " +
-                            "$err = $null; $c1 = New-Object SystemReduct.Services.AppConfig; $c1.AutoCleanRamThreshold = 66; " +
-                            "$okBlocked = $s.Save($c1, [ref]$err); " +
-                            "if ($okBlocked) { throw 'Medium entrou na regiao critica enquanto High mantinha o Mutex!' } " +
-                            "if ([string]::IsNullOrEmpty($err) -or ($err.IndexOf('Timeout', [StringComparison]::OrdinalIgnoreCase) -lt 0)) { throw ('Erro inesperado no bloqueio: ' + $err) } " +
-                            "[IO.File]::WriteAllText('" + blockedFlag.Replace("'", "''") + "', $err); " +
-                            "for ($i = 0; $i -lt 100 -and -not (Test-Path '" + releaseFlag.Replace("'", "''") + "'); $i++) { Start-Sleep -Milliseconds 100 } " +
-                            "$c2 = New-Object SystemReduct.Services.AppConfig; $c2.AutoCleanRamThreshold = 88; " +
-                            "$err2 = $null; if (-not $s.Save($c2, [ref]$err2)) { throw ('Medium falhou ao salvar apos High liberar Mutex: ' + $err2) } " +
-                            "} catch { [IO.File]::WriteAllText('" + errFile1.Replace("'", "''") + "', $_.Exception.ToString()); exit 3 }";
+                            "try {\r\n" +
+                            BuildChildIntegrityPreamble(exePath, ridFile1) +
+                            "$s = New-Object SystemReduct.Services.ConfigService('" + dir1.Replace("'", "''") + "', $null, 250)\r\n" +
+                            "$err = $null; $c1 = New-Object SystemReduct.Services.AppConfig; $c1.AutoCleanRamThreshold = 66\r\n" +
+                            "$okBlocked = $s.Save($c1, [ref]$err)\r\n" +
+                            "if ($okBlocked) { throw 'Medium entrou na regiao critica enquanto High mantinha o Mutex!' }\r\n" +
+                            "if ([string]::IsNullOrEmpty($err) -or ($err.IndexOf('Timeout', [StringComparison]::OrdinalIgnoreCase) -lt 0)) { throw ('Erro inesperado no bloqueio: ' + $err) }\r\n" +
+                            "[IO.File]::WriteAllText('" + blockedFlag.Replace("'", "''") + "', $err)\r\n" +
+                            "for ($i = 0; $i -lt 150 -and -not (Test-Path '" + releaseFlag.Replace("'", "''") + "'); $i++) { Start-Sleep -Milliseconds 100 }\r\n" +
+                            "if (-not (Test-Path '" + releaseFlag.Replace("'", "''") + "')) { throw 'Timeout aguardando liberacao do Mutex pelo processo High.' }\r\n" +
+                            "$c2 = New-Object SystemReduct.Services.AppConfig; $c2.AutoCleanRamThreshold = 88\r\n" +
+                            "$err2 = $null; if (-not $s.Save($c2, [ref]$err2)) { throw ('Medium falhou ao salvar apos High liberar Mutex: ' + $err2) }\r\n" +
+                            "} catch { [IO.File]::WriteAllText('" + errFile1.Replace("'", "''") + "', $_.Exception.ToString()); exit 3 }\r\n";
 
                         int medPid1;
                         string launchErr1;
                         int medExit1;
-                        using (Process medProc1 = StartMediumIntegrityPowerShell(psExe, medScript1, out medPid1, out launchErr1))
+                        using (Process medProc1 = StartMediumIntegrityPowerShell(psExe, dir1, medScript1, out medPid1, out launchErr1))
                         {
                             if (medProc1 == null)
                             {
                                 throw new TestSkippedException("Ambiente elevado nao permitiu spawnar processo Medium Integrity via CreateProcessWithTokenW: " + launchErr1);
                             }
 
-                            bool sawBlocked = WaitForFile(blockedFlag, 10000);
+                            bool sawBlocked = WaitForFileOrExit(blockedFlag, medProc1, 20000);
                             if (!sawBlocked && File.Exists(errFile1))
                             {
                                 Assert.True(false, "Falha no processo Medium (Cenario A): " + File.ReadAllText(errFile1));
@@ -1890,7 +1887,7 @@ namespace SystemReduct.Tests
                             released = true;
                             File.WriteAllText(releaseFlag, "RELEASED");
 
-                            Assert.True(medProc1.WaitForExit(15000), "Processo Medium (Cenario A) deveria encerrar.");
+                            Assert.True(medProc1.WaitForExit(20000), "Processo Medium (Cenario A) deveria encerrar.");
                             medExit1 = medProc1.ExitCode;
                         }
 
@@ -1901,11 +1898,12 @@ namespace SystemReduct.Tests
                         }
 
                         string rid1Text = File.ReadAllText(ridFile1);
-                        Assert.Contains("0x2000:Medium", rid1Text, "Processo filho (Cenario A) deve ter executado em Medium Integrity.");
+                        Assert.Contains("0x2000:Medium:TokenType=1", rid1Text, "Processo filho (Cenario A) deve ter executado com token primario em Medium Integrity (0x2000).");
                         Assert.Equal(88.0, highSvc1.Load().AutoCleanRamThreshold, "High deve ler o valor gravado por Medium apos liberacao.");
                         Console.WriteLine(string.Format(
-                            "       [CENARIO A PASS] High (0x{0:X}) bloqueou Medium ({1}) via Mutex ({2}); apos liberacao Medium salvou 88.",
+                            "       [CENARIO A PASS] High (0x{0:X}) bloqueou Medium (PID={1}, {2}) via Mutex ({3}); apos liberacao Medium salvou 88.",
                             currentRid,
+                            medPid1,
                             rid1Text,
                             highSddl));
                     }
@@ -1934,37 +1932,34 @@ namespace SystemReduct.Tests
                 string errFile2 = Path.Combine(dir2, "s2_medium_err.txt");
 
                 string medScript2 =
-                    "try { " +
-                    "[System.Reflection.Assembly]::LoadFrom('" + exePath.Replace("'", "''") + "') | Out-Null; " +
-                    "$rid = [uint32]0; $lvl = ''; " +
-                    "$null = [SystemReduct.Native.Kernel32Api]::TryGetCurrentProcessIntegrityLevel([ref]$rid, [ref]$lvl); " +
-                    "[IO.File]::WriteAllText('" + ridFile2.Replace("'", "''") + "', ('0x' + $rid.ToString('X') + ':' + $lvl)); " +
-                    "if ($rid -ne 0x2000) { throw ('Filho nao executou em Medium Integrity: ' + $rid.ToString('X')) } " +
-                    "$s = New-Object SystemReduct.Services.ConfigService('" + dir2.Replace("'", "''") + "', $null, 250); " +
-                    "$sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value; " +
-                    "$hMed = $null; $cNew = $false; $cErr = 0; " +
-                    "if (-not [SystemReduct.Native.Kernel32Api]::TryCreateCrossProcessMutexAtomic($s.MutexName, $sid, [ref]$hMed, [ref]$cNew, [ref]$cErr)) { throw ('Atomic create fail Win32=' + $cErr) } " +
-                    "$sddl = $null; $sErr = 0; " +
-                    "$null = [SystemReduct.Native.Kernel32Api]::TryGetKernelObjectSddl($hMed.DangerousGetHandle(), [ref]$sddl, [ref]$sErr); " +
-                    "[IO.File]::WriteAllText('" + sddlFile2.Replace("'", "''") + "', ($sddl + '')); " +
-                    "$m = New-Object System.Threading.Mutex($false); $oldH = $m.SafeWaitHandle; $m.SafeWaitHandle = $hMed; if ($oldH -ne $null) { $oldH.Dispose() }; " +
-                    "if (-not $m.WaitOne(5000)) { throw 'Medium nao adquiriu proprio Mutex atomico' } " +
-                    "try { " +
-                    "[IO.File]::WriteAllText('" + heldFlag2.Replace("'", "''") + "', 'HELD'); " +
-                    "for ($i = 0; $i -lt 100 -and -not (Test-Path '" + highProbedFlag2.Replace("'", "''") + "'); $i++) { Start-Sleep -Milliseconds 100 } " +
-                    "$c = New-Object SystemReduct.Services.AppConfig; $c.AutoCleanRamThreshold = 91; " +
-                    "$wErr = $null; if (-not $s.Save($c, [ref]$wErr)) { throw ('Medium falhou ao salvar: ' + $wErr) } " +
-                    "} finally { $m.ReleaseMutex(); $m.Dispose(); } " +
-                    "} catch { [IO.File]::WriteAllText('" + errFile2.Replace("'", "''") + "', $_.Exception.ToString()); exit 4 }";
+                    "try {\r\n" +
+                    BuildChildIntegrityPreamble(exePath, ridFile2) +
+                    "$s = New-Object SystemReduct.Services.ConfigService('" + dir2.Replace("'", "''") + "', $null, 250)\r\n" +
+                    "$sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value\r\n" +
+                    "$hMed = $null; $cNew = $false; $cErr = 0\r\n" +
+                    "if (-not [SystemReduct.Native.Kernel32Api]::TryCreateCrossProcessMutexAtomic($s.MutexName, $sid, [ref]$hMed, [ref]$cNew, [ref]$cErr)) { throw ('Atomic create fail Win32=' + $cErr) }\r\n" +
+                    "$sddl = $null; $sErr = 0\r\n" +
+                    "$null = [SystemReduct.Native.Kernel32Api]::TryGetKernelObjectSddl($hMed.DangerousGetHandle(), [ref]$sddl, [ref]$sErr)\r\n" +
+                    "[IO.File]::WriteAllText('" + sddlFile2.Replace("'", "''") + "', ($sddl + ''))\r\n" +
+                    "$m = New-Object System.Threading.Mutex($false); $oldH = $m.SafeWaitHandle; $m.SafeWaitHandle = $hMed; if ($oldH -ne $null) { $oldH.Dispose() }\r\n" +
+                    "if (-not $m.WaitOne(5000)) { throw 'Medium nao adquiriu proprio Mutex atomico' }\r\n" +
+                    "try {\r\n" +
+                    "[IO.File]::WriteAllText('" + heldFlag2.Replace("'", "''") + "', 'HELD')\r\n" +
+                    "for ($i = 0; $i -lt 150 -and -not (Test-Path '" + highProbedFlag2.Replace("'", "''") + "'); $i++) { Start-Sleep -Milliseconds 100 }\r\n" +
+                    "if (-not (Test-Path '" + highProbedFlag2.Replace("'", "''") + "')) { throw 'Timeout aguardando probe do processo High.' }\r\n" +
+                    "$c = New-Object SystemReduct.Services.AppConfig; $c.AutoCleanRamThreshold = 91\r\n" +
+                    "$wErr = $null; if (-not $s.Save($c, [ref]$wErr)) { throw ('Medium falhou ao salvar: ' + $wErr) }\r\n" +
+                    "} finally { $m.ReleaseMutex(); $m.Dispose() }\r\n" +
+                    "} catch { [IO.File]::WriteAllText('" + errFile2.Replace("'", "''") + "', $_.Exception.ToString()); exit 4 }\r\n";
 
                 int medPid2;
                 string launchErr2;
                 int medExit2;
-                using (Process medProc2 = StartMediumIntegrityPowerShell(psExe, medScript2, out medPid2, out launchErr2))
+                using (Process medProc2 = StartMediumIntegrityPowerShell(psExe, dir2, medScript2, out medPid2, out launchErr2))
                 {
                     Assert.NotNull(medProc2, "Spawn de processo Medium (Cenario B) falhou: " + launchErr2);
 
-                    bool medHeld = WaitForFile(heldFlag2, 10000);
+                    bool medHeld = WaitForFileOrExit(heldFlag2, medProc2, 20000);
                     if (!medHeld && File.Exists(errFile2))
                     {
                         Assert.True(false, "Falha no processo Medium (Cenario B): " + File.ReadAllText(errFile2));
@@ -1978,7 +1973,7 @@ namespace SystemReduct.Tests
                     Assert.Contains("Timeout", highErr, "Bloqueio de High deve diagnosticar Timeout.");
 
                     File.WriteAllText(highProbedFlag2, "PROBED");
-                    Assert.True(medProc2.WaitForExit(15000), "Processo Medium (Cenario B) deveria encerrar.");
+                    Assert.True(medProc2.WaitForExit(20000), "Processo Medium (Cenario B) deveria encerrar.");
                     medExit2 = medProc2.ExitCode;
                 }
 
@@ -1990,14 +1985,15 @@ namespace SystemReduct.Tests
 
                 string rid2Text = File.ReadAllText(ridFile2);
                 string sddl2Text = File.Exists(sddlFile2) ? File.ReadAllText(sddlFile2) : "";
-                Assert.Contains("0x2000:Medium", rid2Text, "Processo filho (Cenario B) deve ter executado em Medium Integrity.");
+                Assert.Contains("0x2000:Medium:TokenType=1", rid2Text, "Processo filho (Cenario B) deve ter executado com token primario em Medium Integrity (0x2000).");
                 AppConfig afterMed = highSvc2.Load();
                 Assert.Equal(91.0, afterMed.AutoCleanRamThreshold, "High deve ler valor 91 gravado por Medium.");
                 afterMed.AutoCleanRamThreshold = 93;
                 Assert.True(highSvc2.Save(afterMed), "High deve conseguir adquirir Mutex e salvar apos Medium liberar.");
                 Assert.Equal(93.0, highSvc2.Load().AutoCleanRamThreshold, "Valor 93 gravado por High deve persistir.");
                 Console.WriteLine(string.Format(
-                    "       [CENARIO B PASS] Medium ({0}) bloqueou High (0x{1:X}) via Mutex ({2}); apos liberacao High leu 91 e salvou 93.",
+                    "       [CENARIO B PASS] Medium (PID={0}, {1}) bloqueou High (0x{2:X}) via Mutex ({3}); apos liberacao High leu 91 e salvou 93.",
+                    medPid2,
                     rid2Text,
                     currentRid,
                     sddl2Text));
@@ -2036,25 +2032,21 @@ namespace SystemReduct.Tests
                 using (Mutex watcherHandle = WrapSafeWaitHandleAsMutex(hWatch))
                 {
                     string medScript3 =
-                        "try { " +
-                        "[System.Reflection.Assembly]::LoadFrom('" + exePath.Replace("'", "''") + "') | Out-Null; " +
-                        "$rid = [uint32]0; $lvl = ''; " +
-                        "$null = [SystemReduct.Native.Kernel32Api]::TryGetCurrentProcessIntegrityLevel([ref]$rid, [ref]$lvl); " +
-                        "[IO.File]::WriteAllText('" + ridFile3.Replace("'", "''") + "', ('0x' + $rid.ToString('X') + ':' + $lvl)); " +
-                        "if ($rid -ne 0x2000) { throw ('Filho nao executou em Medium Integrity: ' + $rid.ToString('X')) } " +
-                        "$s = New-Object SystemReduct.Services.ConfigService('" + dir3.Replace("'", "''") + "'); " +
-                        "$m = [System.Threading.Mutex]::OpenExisting($s.MutexName, [System.Security.AccessControl.MutexRights]::Synchronize -bor [System.Security.AccessControl.MutexRights]::Modify); " +
-                        "if ($m.WaitOne(5000)) { [IO.File]::WriteAllText('" + abFlag3.Replace("'", "''") + "', 'ABANDON'); [Environment]::Exit(0) } " +
-                        "throw 'Medium nao adquiriu Mutex para abandonar'; " +
-                        "} catch { [IO.File]::WriteAllText('" + errFile3.Replace("'", "''") + "', $_.Exception.ToString()); [Environment]::Exit(5) }";
+                        "try {\r\n" +
+                        BuildChildIntegrityPreamble(exePath, ridFile3) +
+                        "$s = New-Object SystemReduct.Services.ConfigService('" + dir3.Replace("'", "''") + "')\r\n" +
+                        "$m = [System.Threading.Mutex]::OpenExisting($s.MutexName, [System.Security.AccessControl.MutexRights]::Synchronize -bor [System.Security.AccessControl.MutexRights]::Modify)\r\n" +
+                        "if ($m.WaitOne(5000)) { [IO.File]::WriteAllText('" + abFlag3.Replace("'", "''") + "', 'ABANDON'); [Environment]::Exit(0) }\r\n" +
+                        "throw 'Medium nao adquiriu Mutex para abandonar'\r\n" +
+                        "} catch { [IO.File]::WriteAllText('" + errFile3.Replace("'", "''") + "', $_.Exception.ToString()); [Environment]::Exit(5) }\r\n";
 
                     int medPid3;
                     string launchErr3;
                     int medExit3;
-                    using (Process medProc3 = StartMediumIntegrityPowerShell(psExe, medScript3, out medPid3, out launchErr3))
+                    using (Process medProc3 = StartMediumIntegrityPowerShell(psExe, dir3, medScript3, out medPid3, out launchErr3))
                     {
                         Assert.NotNull(medProc3, "Spawn de processo Medium (Cenario C) falhou: " + launchErr3);
-                        Assert.True(medProc3.WaitForExit(15000), "Processo Medium (Cenario C) deveria encerrar abruptamente.");
+                        Assert.True(medProc3.WaitForExit(20000), "Processo Medium (Cenario C) deveria encerrar abruptamente.");
                         medExit3 = medProc3.ExitCode;
                     }
 
@@ -2065,7 +2057,7 @@ namespace SystemReduct.Tests
                     }
 
                     string rid3Text = File.ReadAllText(ridFile3);
-                    Assert.Contains("0x2000:Medium", rid3Text, "Processo filho (Cenario C) deve ter executado em Medium Integrity.");
+                    Assert.Contains("0x2000:Medium:TokenType=1", rid3Text, "Processo filho (Cenario C) deve ter executado com token primario em Medium Integrity (0x2000).");
                     Assert.True(File.Exists(abFlag3), "Processo Medium deveria ter adquirido o Mutex antes de abandonar.");
 
                     ApiLogger.Clear();
@@ -2089,7 +2081,8 @@ namespace SystemReduct.Tests
                     Assert.True(highSvc3.Save(rec3), "High deve salvar normalmente apos adquirir Mutex abandonado por Medium.");
                     Assert.Equal(87.0, highSvc3.Load().AutoCleanRamThreshold, "Dados salvos apos recuperacao de abandono devem persistir.");
                     Console.WriteLine(string.Format(
-                        "       [CENARIO C PASS] Medium ({0}) abandonou Mutex; High (0x{1:X}) capturou AbandonedMutexException, preservou 78 e salvou 87.",
+                        "       [CENARIO C PASS] Medium (PID={0}, {1}) abandonou Mutex; High (0x{2:X}) capturou AbandonedMutexException, preservou 78 e salvou 87.",
+                        medPid3,
                         rid3Text,
                         currentRid));
                 }
@@ -2100,16 +2093,120 @@ namespace SystemReduct.Tests
             }
         }
 
-        private static bool WaitForFile(string path, int timeoutMs)
+        private static string BuildChildIntegrityPreamble(string exePath, string ridFile)
+        {
+            return
+                "[System.Reflection.Assembly]::LoadFrom('" + exePath.Replace("'", "''") + "') | Out-Null\r\n" +
+                "$rid = [uint32]0; $lvl = ''\r\n" +
+                "$okI = [SystemReduct.Native.Kernel32Api]::TryGetCurrentProcessIntegrityLevel([ref]$rid, [ref]$lvl)\r\n" +
+                "$hTok = [IntPtr]::Zero; $tokType = 0\r\n" +
+                "if ([SystemReduct.Native.Kernel32Api]::OpenProcessToken([SystemReduct.Native.Kernel32Api]::GetCurrentProcess(), [SystemReduct.Native.Kernel32Api]::TOKEN_QUERY, [ref]$hTok) -and $hTok -ne [IntPtr]::Zero) {\r\n" +
+                "  $buf = [System.Runtime.InteropServices.Marshal]::AllocHGlobal(4)\r\n" +
+                "  try { $retLen = [uint32]0; if ([SystemReduct.Native.Kernel32Api]::GetTokenInformation($hTok, 8, $buf, 4, [ref]$retLen)) { $tokType = [System.Runtime.InteropServices.Marshal]::ReadInt32($buf) } }\r\n" +
+                "  finally { [System.Runtime.InteropServices.Marshal]::FreeHGlobal($buf); $null = [SystemReduct.Native.Kernel32Api]::CloseHandle($hTok) }\r\n" +
+                "}\r\n" +
+                "[IO.File]::WriteAllText('" + ridFile.Replace("'", "''") + "', ('0x' + $rid.ToString('X') + ':' + $lvl + ':TokenType=' + $tokType))\r\n" +
+                "if (-not $okI) { throw 'Falha ao consultar Integrity Level do processo filho.' }\r\n" +
+                "if ($tokType -ne 1) { throw ('Processo filho nao executa com TokenPrimary (TokenType=' + $tokType + ')') }\r\n" +
+                "if ($rid -ne 0x2000 -or $rid -ge 0x3000) { throw ('Filho nao executou exatamente em Medium Integrity (0x2000): 0x' + $rid.ToString('X')) }\r\n";
+        }
+
+        private static bool WaitForFileOrExit(string path, Process proc, int timeoutMs)
         {
             int waited = 0;
             while (waited < timeoutMs)
             {
                 if (File.Exists(path)) return true;
+                if (proc != null && proc.HasExited)
+                {
+                    Thread.Sleep(200);
+                    return File.Exists(path);
+                }
                 Thread.Sleep(50);
                 waited += 50;
             }
             return File.Exists(path);
+        }
+
+        private static bool TryInspectTokenTypeAndIntegrity(IntPtr hToken, out int tokenType, out uint integrityRid, out string error)
+        {
+            tokenType = 0;
+            integrityRid = 0;
+            error = null;
+
+            const int TokenTypeClass = 8;
+            IntPtr typeBuf = Marshal.AllocHGlobal(4);
+            try
+            {
+                uint typeRetLen;
+                if (!Kernel32Api.GetTokenInformation(hToken, TokenTypeClass, typeBuf, 4, out typeRetLen))
+                {
+                    int err = Marshal.GetLastWin32Error();
+                    error = string.Format("GetTokenInformation(TokenType) falhou (Win32={0} / 0x{1:X8}).", err, unchecked((uint)err));
+                    return false;
+                }
+                tokenType = Marshal.ReadInt32(typeBuf);
+            }
+            finally
+            {
+                Marshal.FreeHGlobal(typeBuf);
+            }
+
+            uint needed = 0;
+            Kernel32Api.GetTokenInformation(hToken, Kernel32Api.TokenIntegrityLevel, IntPtr.Zero, 0, out needed);
+            if (needed == 0 || needed > 4096)
+            {
+                int err = Marshal.GetLastWin32Error();
+                error = string.Format("GetTokenInformation(TokenIntegrityLevel size) falhou (Win32={0} / 0x{1:X8}).", err, unchecked((uint)err));
+                return false;
+            }
+
+            IntPtr ilBuf = Marshal.AllocHGlobal((int)needed);
+            try
+            {
+                uint retLen;
+                if (!Kernel32Api.GetTokenInformation(hToken, Kernel32Api.TokenIntegrityLevel, ilBuf, needed, out retLen))
+                {
+                    int err = Marshal.GetLastWin32Error();
+                    error = string.Format("GetTokenInformation(TokenIntegrityLevel) falhou (Win32={0} / 0x{1:X8}).", err, unchecked((uint)err));
+                    return false;
+                }
+
+                IntPtr pSid = Marshal.ReadIntPtr(ilBuf);
+                if (pSid == IntPtr.Zero)
+                {
+                    error = "TokenIntegrityLevel retornou SID nulo.";
+                    return false;
+                }
+
+                IntPtr pCount = Kernel32Api.GetSidSubAuthorityCount(pSid);
+                if (pCount == IntPtr.Zero)
+                {
+                    error = "GetSidSubAuthorityCount retornou nulo.";
+                    return false;
+                }
+
+                byte count = Marshal.ReadByte(pCount);
+                if (count == 0)
+                {
+                    error = "SID de integridade sem sub-autoridades.";
+                    return false;
+                }
+
+                IntPtr pRid = Kernel32Api.GetSidSubAuthority(pSid, (uint)(count - 1));
+                if (pRid == IntPtr.Zero)
+                {
+                    error = "GetSidSubAuthority retornou nulo.";
+                    return false;
+                }
+
+                integrityRid = unchecked((uint)Marshal.ReadInt32(pRid));
+                return true;
+            }
+            finally
+            {
+                Marshal.FreeHGlobal(ilBuf);
+            }
         }
 
         private static Mutex WrapSafeWaitHandleAsMutex(SafeWaitHandle handle)
@@ -2194,7 +2291,7 @@ namespace SystemReduct.Tests
             IntPtr hToken,
             uint dwLogonFlags,
             string lpApplicationName,
-            string lpCommandLine,
+            StringBuilder lpCommandLine,
             uint dwCreationFlags,
             IntPtr lpEnvironment,
             string lpCurrentDirectory,
@@ -2205,7 +2302,7 @@ namespace SystemReduct.Tests
         [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         private static extern uint GetLengthSid(IntPtr pSid);
 
-        private static Process StartMediumIntegrityPowerShell(string psExe, string script, out int pid, out string error)
+        private static Process StartMediumIntegrityPowerShell(string psExe, string workDir, string script, out int pid, out string error)
         {
             pid = 0;
             error = null;
@@ -2213,6 +2310,7 @@ namespace SystemReduct.Tests
             IntPtr hDup = IntPtr.Zero;
             IntPtr pMedSid = IntPtr.Zero;
             IntPtr pTmlBuf = IntPtr.Zero;
+            string scriptPath = null;
 
             try
             {
@@ -2223,25 +2321,29 @@ namespace SystemReduct.Tests
                 const uint MAXIMUM_ALLOWED = 0x02000000;
                 const uint SE_GROUP_INTEGRITY = 0x00000020;
                 const uint CREATE_NO_WINDOW = 0x08000000;
+                const int CreateProcessWithTokenMaxCmdChars = 1024;
 
                 if (!Kernel32Api.OpenProcessToken(
                     Kernel32Api.GetCurrentProcess(),
                     TOKEN_DUPLICATE | Kernel32Api.TOKEN_QUERY | TOKEN_ASSIGN_PRIMARY | TOKEN_ADJUST_DEFAULT | TOKEN_ADJUST_SESSIONID,
                     out hToken))
                 {
-                    error = "OpenProcessToken falhou (Win32=" + Marshal.GetLastWin32Error() + ").";
+                    int win32Err = Marshal.GetLastWin32Error();
+                    error = string.Format("OpenProcessToken falhou (Win32={0} / 0x{1:X8}).", win32Err, unchecked((uint)win32Err));
                     return null;
                 }
 
                 if (!DuplicateTokenEx(hToken, MAXIMUM_ALLOWED, IntPtr.Zero, 2, 1, out hDup))
                 {
-                    error = "DuplicateTokenEx falhou (Win32=" + Marshal.GetLastWin32Error() + ").";
+                    int win32Err = Marshal.GetLastWin32Error();
+                    error = string.Format("DuplicateTokenEx falhou (Win32={0} / 0x{1:X8}).", win32Err, unchecked((uint)win32Err));
                     return null;
                 }
 
                 if (!ConvertStringSidToSidW("S-1-16-8192", out pMedSid) || pMedSid == IntPtr.Zero)
                 {
-                    error = "ConvertStringSidToSidW(S-1-16-8192) falhou (Win32=" + Marshal.GetLastWin32Error() + ").";
+                    int win32Err = Marshal.GetLastWin32Error();
+                    error = string.Format("ConvertStringSidToSidW(S-1-16-8192) falhou (Win32={0} / 0x{1:X8}).", win32Err, unchecked((uint)win32Err));
                     return null;
                 }
 
@@ -2256,18 +2358,52 @@ namespace SystemReduct.Tests
 
                 if (!SetTokenInformation(hDup, Kernel32Api.TokenIntegrityLevel, pTmlBuf, (uint)tmlSize + sidLen))
                 {
-                    error = "SetTokenInformation(TokenIntegrityLevel=Medium) falhou (Win32=" + Marshal.GetLastWin32Error() + ").";
+                    int win32Err = Marshal.GetLastWin32Error();
+                    error = string.Format("SetTokenInformation(TokenIntegrityLevel=Medium) falhou (Win32={0} / 0x{1:X8}).", win32Err, unchecked((uint)win32Err));
                     return null;
                 }
 
-                string encodedCmd = Convert.ToBase64String(Encoding.Unicode.GetBytes(script));
-                string cmdLine = "\"" + psExe + "\" -NoProfile -NonInteractive -EncodedCommand " + encodedCmd;
+                int dupTokenType;
+                uint dupIntegrityRid;
+                string inspectErr;
+                if (!TryInspectTokenTypeAndIntegrity(hDup, out dupTokenType, out dupIntegrityRid, out inspectErr))
+                {
+                    error = "Falha ao validar token duplicado antes de CreateProcessWithTokenW: " + inspectErr;
+                    return null;
+                }
+                if (dupTokenType != 1 || dupIntegrityRid != Kernel32Api.SECURITY_MANDATORY_MEDIUM_RID)
+                {
+                    error = string.Format(
+                        "Token duplicado invalido (esperado TokenPrimary=1 e RID=0x2000; obtido TokenType={0}, RID=0x{1:X}).",
+                        dupTokenType,
+                        dupIntegrityRid);
+                    return null;
+                }
+
+                // CreateProcessWithTokenW impoe limite estrito de 1024 caracteres em lpCommandLine
+                // (StringCchLengthW retorna STRSAFE_E_INVALID_PARAMETER = 0x80070057 / -2147024809 acima de 1024).
+                // Grava o script em arquivo .ps1 no diretorio isolado do teste e passa buffer mutavel (StringBuilder).
+                scriptPath = Path.Combine(workDir, "child_medium_" + Guid.NewGuid().ToString("N") + ".ps1");
+                File.WriteAllText(scriptPath, script, new UTF8Encoding(true));
+
+                string cmdText = "\"" + psExe + "\" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"" + scriptPath + "\"";
+                if (cmdText.Length > CreateProcessWithTokenMaxCmdChars)
+                {
+                    try { File.Delete(scriptPath); } catch { }
+                    error = string.Format(
+                        "lpCommandLine excede o limite maximo de {0} caracteres de CreateProcessWithTokenW (len={1}).",
+                        CreateProcessWithTokenMaxCmdChars,
+                        cmdText.Length);
+                    return null;
+                }
+
+                StringBuilder cmdLine = new StringBuilder(cmdText, Math.Max(cmdText.Length + 1, CreateProcessWithTokenMaxCmdChars));
 
                 STARTUPINFO_TEST si = new STARTUPINFO_TEST();
                 si.cb = Marshal.SizeOf(typeof(STARTUPINFO_TEST));
                 PROCESS_INFORMATION_TEST pi;
 
-                if (!CreateProcessWithTokenW(
+                bool created = CreateProcessWithTokenW(
                     hDup,
                     0,
                     psExe,
@@ -2276,9 +2412,19 @@ namespace SystemReduct.Tests
                     IntPtr.Zero,
                     null,
                     ref si,
-                    out pi))
+                    out pi);
+                int createErr = created ? 0 : Marshal.GetLastWin32Error();
+
+                if (!created)
                 {
-                    error = "CreateProcessWithTokenW falhou (Win32=" + Marshal.GetLastWin32Error() + ").";
+                    try { File.Delete(scriptPath); } catch { }
+                    error = string.Format(
+                        "CreateProcessWithTokenW falhou (Win32={0} / 0x{1:X8}, cmdLen={2}, tokenType={3}, tokenRid=0x{4:X}).",
+                        createErr,
+                        unchecked((uint)createErr),
+                        cmdText.Length,
+                        dupTokenType,
+                        dupIntegrityRid);
                     return null;
                 }
 
@@ -2299,6 +2445,10 @@ namespace SystemReduct.Tests
             }
             catch (Exception ex)
             {
+                if (!string.IsNullOrEmpty(scriptPath))
+                {
+                    try { if (File.Exists(scriptPath)) File.Delete(scriptPath); } catch { }
+                }
                 error = ex.Message;
                 return null;
             }
