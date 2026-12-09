@@ -1,3 +1,8 @@
+param(
+    [ValidateSet("Release", "Debug")]
+    [string]$Configuration = "Release"
+)
+
 $ErrorActionPreference = "Stop"
 
 $root = Split-Path -Parent $MyInvocation.MyCommand.Path
@@ -22,11 +27,17 @@ if (-not (Test-Path $outDir)) {
 
 $sources = Get-ChildItem -Path (Join-Path $root "src") -Filter "*.cs" -Recurse | ForEach-Object { $_.FullName }
 
+$modeFlags = if ($Configuration -eq "Debug") {
+    @("/debug:full", "/define:DEBUG")
+} else {
+    @("/optimize+")
+}
+
 $args = @(
     "/nologo",
     "/target:winexe",
     "/platform:x64",
-    "/optimize+",
+    "/warnaserror+",
     "/utf8output",
     "/win32manifest:$manifest",
     "/win32icon:$iconPath",
@@ -41,9 +52,9 @@ $args = @(
     "/r:$fw\System.Xml.dll",
     "/r:$fw\System.Windows.Forms.dll",
     "/r:$fw\System.Drawing.dll"
-) + $sources
+) + $modeFlags + $sources
 
-Write-Host "Compilando SystemReduct ($($sources.Count) arquivos C#)..." -ForegroundColor Cyan
+Write-Host "Compilando SystemReduct [$Configuration] ($($sources.Count) arquivos C#)..." -ForegroundColor Cyan
 & $csc @args
 
 if ($LASTEXITCODE -ne 0) {
